@@ -1,0 +1,38 @@
+---
+title: pulzr-codec
+description: A sandboxed WebAssembly runtime for IoT device codecs, and the tool to write and test them exactly as they run.
+template: splash
+---
+
+import { Hero, Features } from '@pulzr/docs-theme/components';
+import { LinkCard, CardGrid } from '@astrojs/starlight/components';
+
+<Hero
+	title="pulzr-codec"
+	tagline="The runtime for IoT device codecs: JavaScript payload formatters and Rust modules, run on WebAssembly with hard limits and a small, versioned host API. Write a codec, test it exactly as it will run, or serve codecs yourself."
+	actions={[
+		{ text: 'Get started', link: '/pulzr-codec/getting-started.html' },
+		{ text: 'Host API', link: '/pulzr-codec/host-api.html', variant: 'minimal' },
+		{ text: 'GitHub', link: 'https://github.com/pulzar-net/pulzr-codec', variant: 'minimal' },
+	]}
+/>
+
+<Features
+	items={[
+		{ title: 'Codecs you already have', body: 'The Things Stack and ChirpStack payload formatters, zigbee-herdsman-converters and Z-Wave JS run unchanged, answer for answer.', link: '/pulzr-codec/compatibility.html' },
+		{ title: 'Devices on a LAN', body: 'Plugs, lights and cameras that speak their own protocol over IP: the codec answers each command with the requests to make.', link: '/pulzr-codec/ip-codecs.html' },
+		{ title: 'Libraries, only what is used', body: 'A codec requires a library\'s modules by id; only those it uses are bundled into it.', link: '/pulzr-codec/libraries.html' },
+		{ title: 'A sandbox with limits', body: 'No filesystem, network or clock. Time and memory are bounded, and a failing codec leaves nothing behind.', link: '/pulzr-codec/security.html' },
+		{ title: 'Crypto in the host', body: 'AES, AES-GCM, HMAC, SHA, CRC, base64 and XML as host calls, ten times faster than JavaScript.', mark: 'rust', link: '/pulzr-codec/host-api.html' },
+		{ title: 'Fast', body: '0.13 ms to start a compiled codec, 0.02 ms a warm call, 290 MB for 256 warm codecs.', link: '/pulzr-codec/compatibility.html' },
+	]}
+/>
+
+## Where to go next
+
+<CardGrid>
+	<LinkCard title="Getting started" description="Download it and run a codec package's examples." href="/pulzr-codec/getting-started.html" />
+	<LinkCard title="Devices on a LAN" description="Drive a plug or a camera over HTTP or TCP." href="/pulzr-codec/ip-codecs.html" />
+	<LinkCard title="Proposing a host call" description="When your codec needs something the host does not offer." href="/pulzr-codec/host-calls.html" />
+	<LinkCard title="Community codecs" description="Codecs for LAN devices, each from its author's repository." href="https://github.com/pulzar-net/community-ip-codecs" />
+</CardGrid>

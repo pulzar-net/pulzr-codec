@@ -1,0 +1,171 @@
+# A version tag (v0.1.0) publishes a GitHub release: pulzr-codec for Linux
+# (x86_64, aarch64), macOS (Apple silicon) and Windows, each archive with the
+# JS engine (engine.wasm, the same on every platform) beside the binary, and
+# their SHA-256 sums; and the container images tagged with the version. The
+# tag must match Cargo.toml's version; CI has already tested the commit.
+# Run it by hand with a tag to build one again.
+
+name: release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The version tag to build and publish (v0.1.0)
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  engine:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.TAG }}
+      - name: The tag matches Cargo.toml
+        run: |
+          version="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "pulzr-codec") | .version')"
+          [ "v${version}" = "${TAG}" ] || { echo "tag ${TAG} is not v${version}" >&2; exit 1; }
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip1
+      - run: sudo apt-get update && sudo apt-get install -y clang libclang-dev
+      - run: cd engine && cargo build --release --locked
+      - run: cargo build --release --locked
+      - run: ./target/release/pulzr-codec wizer engine/target/wasm32-wasip1/release/pulzr_js_engine.wasm engine.wasm
+      - uses: actions/upload-artifact@v4
+        with:
+          name: engine
+          path: engine.wasm
+          if-no-files-found: error
+
+  build:
+    needs: engine
+    strategy:
+      matrix:
+        include:
+          - {target: x86_64-unknown-linux-gnu, os: ubuntu-latest}
+          - {target: aarch64-unknown-linux-gnu, os: ubuntu-24.04-arm}
+          - {target: aarch64-apple-darwin, os: macos-14}
+          - {target: x86_64-pc-windows-msvc, os: windows-latest}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.TAG }}
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release --locked --bin pulzr-codec
+      - uses: actions/download-artifact@v4
+        with:
+          name: engine
+      - name: The binary runs the example package's examples
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin=target/release/pulzr-codec; [ -f "${bin}.exe" ] && bin="${bin}.exe"
+          PULZR_ENGINE=engine.wasm "${bin}" test examples/http-plug
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          name="pulzr-codec-${TAG}-${{ matrix.target }}"
+          mkdir -p "${RUNNER_TEMP}/${name}" "${RUNNER_TEMP}/assets"
+          bin=target/release/pulzr-codec; [ -f "${bin}.exe" ] && bin="${bin}.exe"
+          cp "${bin}" engine.wasm LICENSE NOTICE README.md "${RUNNER_TEMP}/${name}/"
+          cd "${RUNNER_TEMP}"
+          if [ "${{ runner.os }}" = Windows ]; then
+            7z a -tzip "assets/${name}.zip" "${name}" >/dev/null
+          else
+            tar czf "assets/${name}.tar.gz" "${name}"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: ${{ runner.temp }}/assets/*
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.TAG }}
+      - uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/assets
+          merge-multiple: true
+      - name: Release notes from the tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The annotated tag's message (git tag -a vX.Y.Z --cleanup=whitespace
+          # -F notes.md), else GitHub's generated notes; never none.
+          set -euo pipefail
+          notes="${RUNNER_TEMP}/notes.md"
+          git fetch -q --force origin "refs/tags/${TAG}:refs/tags/${TAG}"
+          : > "${notes}"
+          if [ "$(git cat-file -t "refs/tags/${TAG}")" = tag ]; then
+            git cat-file tag "refs/tags/${TAG}" | sed '1,/^$/d; /^-----BEGIN [A-Z ]*SIGNATURE-----$/,$d' > "${notes}"
+          fi
+          if ! awk -v t="${TAG}" 'NF && $0 != t { f = 1 } END { exit !f }' "${notes}"; then
+            gh api "repos/${GITHUB_REPOSITORY}/releases/generate-notes" -f tag_name="${TAG}" -q .body > "${notes}"
+          fi
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd "${RUNNER_TEMP}/assets"
+          rm -f engine.wasm
+          sha256sum pulzr-codec-* > SHA256SUMS
+          gh release create "${TAG}" ./* --repo "${GITHUB_REPOSITORY}" --title "${TAG}" --notes-file "${RUNNER_TEMP}/notes.md" --verify-tag
+
+  images:
+    needs: engine
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.TAG }}
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          platforms: linux/amd64
+          tags: |
+            ghcr.io/pulzar-net/pulzr-codec:${{ env.TAG }}
+            ghcr.io/pulzar-net/pulzr-codec:latest
+          cache-from: type=gha
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: builder
+          push: true
+          platforms: linux/amd64
+          tags: |
+            ghcr.io/pulzar-net/pulzr-codec-builder:${{ env.TAG }}
+            ghcr.io/pulzar-net/pulzr-codec-builder:latest
+          cache-from: type=gha

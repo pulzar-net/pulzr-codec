@@ -1,0 +1,6 @@
+# Tests call codecs on cargo's test threads, whose 2 MB default is the size
+# of wasmtime's own stack limit (PULZR_WASM_STACK): deep recursion overflowed
+# the thread before wasmtime could trap it. The server runs codecs on 16 MB
+# threads (src/main.rs); tests get the same.
+[env]
+RUST_MIN_STACK = "16777216"

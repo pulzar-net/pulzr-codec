@@ -1,0 +1,6 @@
+{
+  "fn": "encodeDownlink",
+  "input": {"ip": {"command": "status", "params": {}, "device": {"address": "192.168.1.20"},
+                   "results": [{"ok": true, "status": 200, "body": "{\"on\": true, \"watts\": 12.5}"}]}},
+  "expect": {"data": {"status": "done", "data": {"on": true, "watts": 12.5}}}
+}

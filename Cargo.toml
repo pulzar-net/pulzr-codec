@@ -1,0 +1,49 @@
+[package]
+name = "pulzr-codec"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Pulzr's codec runtime: JS (QuickJS) and native codecs as WASM on wasmtime"
+repository = "https://github.com/pulzar-net/pulzr-codec"
+publish = false
+
+[workspace]
+exclude = ["engine", "examples/native-sample"]
+
+[dependencies]
+anyhow = "1"
+wasmtime = { version = "51.0.0", default-features = false, features = ["cranelift", "pooling-allocator", "runtime", "std", "parallel-compilation", "cache", "async", "anyhow"] }
+wasmtime-wasi = { version = "51.0.0", default-features = false, features = ["p1"] }
+wasmtime-wizer = { version = "51.0.0", default-features = false, features = ["wasmtime"] }
+wasm-encoder = "0.263"
+wasmparser = "0.263"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order", "raw_value", "float_roundtrip"] }
+sha2 = "0.10"
+sha1 = "0.10"
+md-5 = "0.10"
+hmac = "0.12"
+aes = "0.8"
+des = "0.8"
+cbc = { version = "0.1", features = ["alloc"] }
+ecb = { version = "0.1", features = ["alloc"] }
+ctr = "0.9"
+aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
+base64 = "0.22"
+crc = "3"
+quick-xml = "0.38"
+lru = "0.16"
+blake3 = "1"
+hex = "0.4"
+indexmap = { version = "2", features = ["serde"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "process"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json"] }
+jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+
+[dev-dependencies]
+wat = "1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

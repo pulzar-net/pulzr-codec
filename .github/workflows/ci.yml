@@ -1,0 +1,83 @@
+# Builds the engine, its Wizer snapshot and the runtime; runs the host-call
+# vectors, the limits tests and the example package's examples through the
+# CLI; builds the native sample. On main, the container images: the runtime
+# and the compile service (Dockerfile target builder).
+
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip1, wasm32-unknown-unknown
+          components: rustfmt
+      # bindgen in rquickjs-sys; it fetches wasi-sdk itself.
+      - run: sudo apt-get update && sudo apt-get install -y clang libclang-dev
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            engine -> target
+      - run: cargo fmt --check
+      - run: cd engine && cargo build --release --locked
+      - run: cargo build --release --locked
+      - run: ./target/release/pulzr-codec wizer engine/target/wasm32-wasip1/release/pulzr_js_engine.wasm engine.wasm
+      - run: cargo test --release --locked
+      - name: The example package's examples, as the README runs them
+        run: PULZR_ENGINE=engine.wasm ./target/release/pulzr-codec test examples/http-plug
+      - run: cd examples/native-sample && cargo build --release --locked --target wasm32-unknown-unknown
+
+  image:
+    needs: test
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          platforms: linux/amd64
+          tags: |
+            ghcr.io/pulzar-net/pulzr-codec:main
+            ghcr.io/pulzar-net/pulzr-codec:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: builder
+          push: true
+          platforms: linux/amd64
+          tags: |
+            ghcr.io/pulzar-net/pulzr-codec-builder:main
+            ghcr.io/pulzar-net/pulzr-codec-builder:${{ github.sha }}
+          cache-from: type=gha

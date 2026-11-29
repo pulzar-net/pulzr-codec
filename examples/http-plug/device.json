@@ -1,0 +1,10 @@
+{
+  "schema": 0,
+  "vendor": "Example",
+  "model": "HTTP plug",
+  "transport": "ip",
+  "enroll": "lan",
+  "fields": [],
+  "states": [],
+  "events": []
+}

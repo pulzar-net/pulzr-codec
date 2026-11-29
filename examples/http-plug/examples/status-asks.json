@@ -1,0 +1,5 @@
+{
+  "fn": "encodeDownlink",
+  "input": {"ip": {"command": "status", "params": {}, "device": {"address": "192.168.1.20"}}},
+  "expect": {"data": {"status": "pending", "intents": [{"op": "ip.http", "method": "GET", "path": "/api/relay"}]}}
+}

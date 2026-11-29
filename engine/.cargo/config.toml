@@ -1,0 +1,7 @@
+[build]
+target = "wasm32-wasip1"
+
+[target.wasm32-wasip1]
+# 4 MiB of shadow stack: QuickJS-ng has no stack limit of its own on WASI, so
+# deep recursion ends at this or wasmtime's native stack limit, as a trap.
+rustflags = ["-C", "link-arg=-zstack-size=4194304"]

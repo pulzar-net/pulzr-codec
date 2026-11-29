@@ -1,0 +1,41 @@
+name: Host call proposal
+description: A call a codec needs from the host API (pulzr.*)
+labels: [host-call]
+body:
+  - type: input
+    id: call
+    attributes:
+      label: The call, as a codec would use it
+      placeholder: "pulzr.ecdh('x25519', privateKey, peerPublicKey)"
+    validations:
+      required: true
+  - type: input
+    id: standard
+    attributes:
+      label: The standard it implements
+      placeholder: RFC 7748
+    validations:
+      required: true
+  - type: textarea
+    id: use
+    attributes:
+      label: Use case
+      description: The device that needs it, and why plain JavaScript will not do (speed, size, the 50 ms call budget).
+    validations:
+      required: true
+  - type: textarea
+    id: vectors
+    attributes:
+      label: Test vectors
+      description: Known answers from the standard, with the section they come from.
+    validations:
+      required: true
+  - type: dropdown
+    id: who
+    attributes:
+      label: Who writes it
+      options:
+        - I will open a pull request
+        - I would like the maintainers to
+    validations:
+      required: true

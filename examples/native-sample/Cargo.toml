@@ -1,0 +1,20 @@
+[package]
+name = "door-sensor-codec"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "A native codec for a made-up door sensor, as an example"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# The public crate: github.com/pulzar-net/pulzr-package-sdk, codec/.
+pulzr-codec-sdk = { git = "https://github.com/pulzar-net/pulzr-package-sdk" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"
+strip = true

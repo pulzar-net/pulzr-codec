@@ -1,0 +1,7 @@
+{
+  "fn": "encodeDownlink",
+  "input": {"ip": {"command": "switch.off", "params": {}, "device": {"address": "192.168.1.20"},
+                   "results": [{"ok": true, "status": 200, "body": "{}"},
+                               {"ok": true, "status": 200, "body": "{\"on\": false, \"watts\": 0}"}]}},
+  "expect": {"data": {"status": "done", "data": {"on": false}}}
+}

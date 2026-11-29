@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: A security problem
+    url: https://github.com/pulzar-net/pulzr-codec/security/advisories/new
+    about: Report it privately, never in an issue.
+  - name: A problem with one codec
+    url: https://github.com/pulzar-net/community-ip-codecs#reporting-a-problem
+    about: A listed codec's problem belongs on its own repository.
