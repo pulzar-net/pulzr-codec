@@ -89,7 +89,7 @@ jobs:
           fi
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.target }}
+          name: dist-${{ matrix.target }}
           path: ${{ runner.temp }}/assets/*
           if-no-files-found: error
 
@@ -103,8 +103,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: refs/tags/${{ env.TAG }}
+      # The archives only: the images job's build records are artifacts too.
       - uses: actions/download-artifact@v4
         with:
+          pattern: dist-*
           path: ${{ runner.temp }}/assets
           merge-multiple: true
       - name: Release notes from the tag
@@ -129,7 +131,6 @@ jobs:
         run: |
           set -euo pipefail
           cd "${RUNNER_TEMP}/assets"
-          rm -f engine.wasm
           sha256sum pulzr-codec-* > SHA256SUMS
           gh release create "${TAG}" ./* --repo "${GITHUB_REPOSITORY}" --title "${TAG}" --notes-file "${RUNNER_TEMP}/notes.md" --verify-tag
 
