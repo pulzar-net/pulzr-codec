@@ -2,7 +2,7 @@
 # pulzr-codec: the engine (QuickJS for wasm32-wasip1), its Wizer snapshot and
 # the service, in one build. The runtime image holds the binary and
 # engine.wasm beside it, and nothing else.
-FROM rust:1.97-bookworm AS build
+FROM rust:1.100-bookworm AS build
 # bindgen (rquickjs-sys) needs libclang; rquickjs-sys fetches wasi-sdk itself.
 RUN apt-get update && apt-get install -y --no-install-recommends clang libclang-dev && rm -rf /var/lib/apt/lists/* \
  && rustup target add wasm32-wasip1 wasm32-unknown-unknown
@@ -19,7 +19,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # The Rust editor's compiler (pulzr-codec build-serve, src/build.rs): rustc
 # for wasm32 and the codec SDK prebuilt beside it, at the commit crates.io's
 # pulzr-codec-sdk 0.2.0 was published from. `--target builder`.
-FROM rust:1.97-slim-bookworm AS builder
+FROM rust:1.100-slim-bookworm AS builder
 RUN rustup target add wasm32-unknown-unknown \
  && ln -s "$(rustup which rustc)" /usr/local/bin/pulzr-rustc
 ADD https://github.com/pulzar-net/pulzr-package-sdk.git#ba07207a341cb9e9ad07fbe538386da6792a3477 /opt/pulzr/sdk-src
