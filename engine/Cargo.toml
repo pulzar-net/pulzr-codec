@@ -15,7 +15,7 @@ javy = "8.1.0"
 # On WASI, quickjs-ng's own malloc_usable_size is 0, so it counts every
 # allocation as 8 bytes and neither its memory limit nor its GC threshold
 # ever fires; the Rust allocator records each block's size.
-rquickjs = { version = "0.12", default-features = false, features = ["rust-alloc"] }
+rquickjs = { version = "0.15", default-features = false, features = ["rust-alloc"] }
 
 [profile.release]
 opt-level = 3
