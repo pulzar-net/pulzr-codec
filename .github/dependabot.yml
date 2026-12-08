@@ -7,6 +7,27 @@ updates:
     groups:
       cargo:
         patterns: ['*']
+    ignore:
+      # Majors that need code changes, done by hand: the RustCrypto cipher
+      # crates (cipher 0.5 renames the padded encrypt/decrypt API), quick-xml
+      # (new text/escape API) and rquickjs (0.15 lets cyclic garbage outgrow
+      # the 16 MB limit: tests/limits.rs).
+      - dependency-name: aes
+        update-types: ['version-update:semver-major', 'version-update:semver-minor']
+      - dependency-name: des
+        update-types: ['version-update:semver-major', 'version-update:semver-minor']
+      - dependency-name: cbc
+        update-types: ['version-update:semver-major', 'version-update:semver-minor']
+      - dependency-name: ecb
+        update-types: ['version-update:semver-major', 'version-update:semver-minor']
+      - dependency-name: ctr
+        update-types: ['version-update:semver-major', 'version-update:semver-minor']
+      - dependency-name: aes-gcm
+        update-types: ['version-update:semver-major', 'version-update:semver-minor']
+      - dependency-name: quick-xml
+        update-types: ['version-update:semver-major', 'version-update:semver-minor']
+      - dependency-name: rquickjs
+        update-types: ['version-update:semver-major', 'version-update:semver-minor']
   - package-ecosystem: npm
     directory: /docs
     schedule:
@@ -25,3 +46,6 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    groups:
+      docker-minor-and-patch:
+        update-types: [minor, patch]
