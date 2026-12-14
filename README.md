@@ -24,25 +24,41 @@ Download a release for your platform: the archive holds `pulzr-codec` and
 `engine.wasm`, which it finds beside itself.
 
 ```sh
-curl -sSL https://github.com/pulzar-net/pulzr-codec/releases/download/v0.1.0/pulzr-codec-v0.1.0-aarch64-apple-darwin.tar.gz | tar xz
-cd pulzr-codec-v0.1.0-aarch64-apple-darwin
+curl -sSL https://github.com/pulzar-net/pulzr-codec/releases/download/v0.2.0/pulzr-codec-v0.2.0-aarch64-apple-darwin.tar.gz | tar xz
+cd pulzr-codec-v0.2.0-aarch64-apple-darwin
 ./pulzr-codec test examples/http-plug   # from a checkout of this repository
 ```
 
-A codec package is a directory: `device.json`, `decoder.js` and
-`examples/*.json`, each a call and what it must answer. `test` runs every
-example through the codec as the runtime will:
+A codec package is a directory: `device.json`, `decoder.js`,
+`examples/*.json` (each a call and what it must answer) and `tests.json` (frames
+and what they decode to, and commands run to the end against scripted
+answers). `test` runs every one through the codec as the runtime will:
 
 ```
 ok    status-answered.json
 ok    status-asks.json
 ok    switch-off.json
 ok    unreachable.json
+ok    tests.json: status
+ok    tests.json: switch off, then read back
+ok    tests.json: unreachable
+ok    tests.json: an unknown command
+ok    tests.json: nothing to decode
+```
+
+In a codec's own repository, the same test is a GitHub Action, pinned to a
+release ([Testing](https://oss.pulzr.net/pulzr-codec/testing.html)):
+
+```yaml
+- uses: actions/checkout@v7
+- uses: pulzar-net/pulzr-codec@v0.2.0
+  with:
+    path: .
 ```
 
 | Command | What it does |
 |---|---|
-| `pulzr-codec test <dir> [lib=path ...]` | Runs `<dir>/examples/*.json` through the package's codec, its libraries bundled; exits non-zero when one fails |
+| `pulzr-codec test <dir> [lib=path ...]` | Runs `<dir>/examples/*.json` and `<dir>/tests.json` through the package's codec, its libraries bundled; exits non-zero when one fails |
 | `pulzr-codec bundle <dir> [lib=path ...]` | Prints the codec with the library modules it requires ahead of it |
 | `pulzr-codec run <customer\|library> <fn> <codec.js> <input.json>` | One call, its whole answer on stdout and its time on stderr |
 | `pulzr-codec serve` | The HTTP service (below) on port 5600 |

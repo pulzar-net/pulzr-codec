@@ -1,5 +1,5 @@
 # Builds the engine, its Wizer snapshot and the runtime; runs the host-call
-# vectors, the limits tests and the example package's examples through the
+# vectors, the limits tests and the example package's tests through the
 # CLI; builds the native sample. On main, the container images: the runtime
 # and the compile service (Dockerfile target builder).
 
@@ -41,8 +41,13 @@ jobs:
       - run: cargo build --release --locked
       - run: ./target/release/pulzr-codec wizer engine/target/wasm32-wasip1/release/pulzr_js_engine.wasm engine.wasm
       - run: cargo test --release --locked
-      - name: The example package's examples, as the README runs them
+      - name: The example package's tests, as the README runs them
         run: PULZR_ENGINE=engine.wasm ./target/release/pulzr-codec test examples/http-plug
+      - name: A wrong vector fails the test
+        run: |
+          cp -r examples/http-plug "${RUNNER_TEMP}/wrong" && rm -r "${RUNNER_TEMP}/wrong/examples"
+          echo '[{"name": "wrong", "command": "status", "results": [{"ok": true, "status": 200, "body": "{\"on\": true}"}], "expect": {"data": {"on": false}}}]' > "${RUNNER_TEMP}/wrong/tests.json"
+          ! PULZR_ENGINE=engine.wasm ./target/release/pulzr-codec test "${RUNNER_TEMP}/wrong"
       - run: cd examples/native-sample && cargo build --release --locked --target wasm32-unknown-unknown
 
   image:

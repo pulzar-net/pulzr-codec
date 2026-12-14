@@ -11,22 +11,22 @@ engine, which it finds beside itself.
 
 | Platform | Archive |
 |---|---|
-| Linux, x86_64 | `pulzr-codec-v0.1.0-x86_64-unknown-linux-gnu.tar.gz` |
-| Linux, aarch64 (a Raspberry Pi 4 or 5, Graviton) | `pulzr-codec-v0.1.0-aarch64-unknown-linux-gnu.tar.gz` |
-| macOS, Apple silicon | `pulzr-codec-v0.1.0-aarch64-apple-darwin.tar.gz` |
-| Windows, x86_64 | `pulzr-codec-v0.1.0-x86_64-pc-windows-msvc.zip` |
+| Linux, x86_64 | `pulzr-codec-v0.2.0-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux, aarch64 (a Raspberry Pi 4 or 5, Graviton) | `pulzr-codec-v0.2.0-aarch64-unknown-linux-gnu.tar.gz` |
+| macOS, Apple silicon | `pulzr-codec-v0.2.0-aarch64-apple-darwin.tar.gz` |
+| Windows, x86_64 | `pulzr-codec-v0.2.0-x86_64-pc-windows-msvc.zip` |
 
 ```sh
-curl -sSLO https://github.com/pulzar-net/pulzr-codec/releases/download/v0.1.0/SHA256SUMS
-curl -sSLO https://github.com/pulzar-net/pulzr-codec/releases/download/v0.1.0/pulzr-codec-v0.1.0-x86_64-unknown-linux-gnu.tar.gz
+curl -sSLO https://github.com/pulzar-net/pulzr-codec/releases/download/v0.2.0/SHA256SUMS
+curl -sSLO https://github.com/pulzar-net/pulzr-codec/releases/download/v0.2.0/pulzr-codec-v0.2.0-x86_64-unknown-linux-gnu.tar.gz
 sha256sum --check --ignore-missing SHA256SUMS
-tar xzf pulzr-codec-v0.1.0-x86_64-unknown-linux-gnu.tar.gz
+tar xzf pulzr-codec-v0.2.0-x86_64-unknown-linux-gnu.tar.gz
 ```
 
 Or the container image, `ghcr.io/pulzar-net/pulzr-codec`, which runs the
 service.
 
-## Run a package's examples
+## Run a package's tests
 
 A codec package is a directory:
 
@@ -35,12 +35,13 @@ A codec package is a directory:
 | `device.json` | What the device is, and the libraries its codec uses |
 | `decoder.js` | The codec |
 | `examples/*.json` | Calls and what they must answer |
+| `tests.json` | Frames and what they decode to, and commands run to the end ([Testing](/pulzr-codec/testing.html)) |
 
 The repository's `examples/http-plug` is one, a made-up plug with an HTTP API:
 
 ```sh
 git clone https://github.com/pulzar-net/pulzr-codec
-./pulzr-codec-v0.1.0-x86_64-unknown-linux-gnu/pulzr-codec test pulzr-codec/examples/http-plug
+./pulzr-codec-v0.2.0-x86_64-unknown-linux-gnu/pulzr-codec test pulzr-codec/examples/http-plug
 ```
 
 ```

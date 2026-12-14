@@ -1,0 +1,70 @@
+# A codec package's tests in a repository's own Actions: examples/*.json and
+# tests.json, run by the pulzr-codec release this action is pinned to, the
+# runtime Pulzr runs codecs in. Pulzr deploys a linked package's push when its
+# checks pass, so this is the check.
+#
+#   - uses: pulzar-net/pulzr-codec@v0.2.0
+#     with:
+#       path: .
+
+name: pulzr-codec test
+description: Run a codec package's tests (examples/*.json and tests.json) in pulzr-codec, the runtime Pulzr runs codecs in.
+author: Pulzar
+branding:
+  icon: check-circle
+  color: blue
+
+inputs:
+  path:
+    description: The package directory, holding device.json and decoder.js.
+    default: .
+  version:
+    description: The pulzr-codec release to test with (v0.2.0). Default, the release this action is pinned to, else the newest.
+    default: ''
+  libraries:
+    description: Libraries from local directories, name=path, space-separated (pulzr-codec test's own arguments).
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    - name: pulzr-codec test
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GITHUB_TOKEN: ${{ github.token }}
+        VERSION: ${{ inputs.version }}
+        PACKAGE: ${{ inputs.path }}
+        LIBRARIES: ${{ inputs.libraries }}
+      run: |
+        set -euo pipefail
+        version="${VERSION}"
+        # The ref this action was taken at is the last part of its path
+        # (.../_actions/pulzar-net/pulzr-codec/v0.2.0): pinned to a release,
+        # it tests with that release's binary.
+        pinned="$(basename "${GITHUB_ACTION_PATH}")"
+        if [ -z "${version}" ] && [[ "${pinned}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          version="${pinned}"
+        fi
+        if [ -z "${version}" ]; then
+          version="$(gh release view --repo pulzar-net/pulzr-codec --json tagName -q .tagName)"
+        fi
+        case "${RUNNER_OS}-${RUNNER_ARCH}" in
+          Linux-X64) target=x86_64-unknown-linux-gnu ;;
+          Linux-ARM64) target=aarch64-unknown-linux-gnu ;;
+          macOS-ARM64) target=aarch64-apple-darwin ;;
+          *) echo "::error::pulzr-codec has no release for ${RUNNER_OS} ${RUNNER_ARCH}"; exit 1 ;;
+        esac
+        name="pulzr-codec-${version}-${target}"
+        dir="${RUNNER_TEMP}/pulzr-codec-${version}"
+        mkdir -p "${dir}"
+        gh release download "${version}" --repo pulzar-net/pulzr-codec --dir "${dir}" --clobber \
+          --pattern "${name}.tar.gz" --pattern SHA256SUMS
+        cd "${dir}"
+        grep " ${name}.tar.gz\$" SHA256SUMS > sum
+        if command -v sha256sum >/dev/null; then sha256sum -c sum; else shasum -a 256 -c sum; fi
+        tar xzf "${name}.tar.gz"
+        cd "${GITHUB_WORKSPACE}"
+        echo "pulzr-codec ${version}, ${PACKAGE}"
+        # shellcheck disable=SC2086 # name=path pairs, one argument each
+        "${dir}/${name}/pulzr-codec" test "${PACKAGE}" ${LIBRARIES}

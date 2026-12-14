@@ -1,0 +1,36 @@
+[
+  {
+    "name": "status",
+    "command": "status",
+    "device": {"address": "192.168.1.20"},
+    "results": [{"ok": true, "status": 200, "body": "{\"on\": true, \"watts\": 12.5}"}],
+    "expect": {"data": {"on": true, "watts": 12.5},
+               "intents": [{"op": "ip.http", "method": "GET", "path": "/api/relay"}]}
+  },
+  {
+    "name": "switch off, then read back",
+    "command": "switch.off",
+    "device": {"address": "192.168.1.20"},
+    "results": [{"ok": true, "status": 200, "body": "{}"},
+                {"ok": true, "status": 200, "body": "{\"on\": false, \"watts\": 0}"}],
+    "expect": {"data": {"on": false},
+               "intents": [{"method": "POST", "body": "{\"on\":false}"}, {"method": "GET"}]}
+  },
+  {
+    "name": "unreachable",
+    "command": "status",
+    "device": {"address": "192.168.1.20"},
+    "results": [{"ok": false, "error": "connection refused"}],
+    "expect": {"status": "failed", "reason": "undeliverable", "error": "refused"}
+  },
+  {
+    "name": "an unknown command",
+    "command": "dim",
+    "expect": {"status": "failed", "reason": "unknown"}
+  },
+  {
+    "name": "nothing to decode",
+    "bytes": "01",
+    "expect": {}
+  }
+]
