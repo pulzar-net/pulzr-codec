@@ -12,4 +12,4 @@ dependencies = [
 [[package]]
 name = "pulzr-codec-sdk"
 version = "0.2.0"
-source = "git+https://github.com/pulzar-net/pulzr-package-sdk#19cb5b1e0e826bb2a5b7184670fb5a294c701996"
+source = "git+https://github.com/pulzar-net/pulzr-package-sdk#698346100741ef6b5c4432f42d34edf69884b202"
