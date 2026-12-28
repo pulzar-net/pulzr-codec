@@ -92,8 +92,22 @@ jobs:
       - run: cargo build --release --locked -p pulzr-package-host --bin pulzr-package-host
       - name: pulzr-pkg, and pulzr_host to compare with
         run: python -m pip install --quiet ./sdk/python
-      - name: The SDK's packages through both hosts
+      - name: The Python binding, an abi3 wheel
+        run: |
+          python -m pip install --quiet "maturin>=1.9,<2"
+          (cd package-host/python && maturin build --release --locked --out "$RUNNER_TEMP/wheels")
+          ls -l "$RUNNER_TEMP/wheels"
+          python -m pip install --quiet "$RUNNER_TEMP"/wheels/*.whl pytest
+      - name: pulzr_host's own tests, against the binding under its name
+        run: |
+          cp sdk/python/tests/test_host.py package-host/python/tests/
+          python -m pytest -q -p no:cacheprovider package-host/python/tests
+      - name: The SDK's packages through every host
         run: package-host/conformance/run.sh sdk target/release/pulzr-package-host
+      - name: What each host costs a Python service
+        run: |
+          python -I package-host/python/measure.py $(cat "$RUNNER_TEMP/package-host-conformance/packages") --markdown \
+            | tee -a "$GITHUB_STEP_SUMMARY"
 
   image:
     needs: test

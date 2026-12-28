@@ -4,19 +4,22 @@ file, state shared across files, the clock and credentials of the case that
 made the instance), its answer and metering written as JSON lines, as
 `pulzr-package-host test --dump` writes them.
 
-    python3 -I pulzr_host_dump.py <package dir> <out.jsonl>
+    python3 -I pulzr_host_dump.py <package dir> <out.jsonl> [host module]
+
+The host module is pulzr_host unless named: pulzr_package_host runs the same
+cases through this crate's Python binding.
 """
 
+import importlib
 import json
 import pathlib
 import sys
 
-import pulzr_host
-
 KINDS = {'gateway.json': 'adapter', 'driver.json': 'driver', 'integration.json': 'module'}
 
 
-def main(package, out):
+def main(package, out, host_module='pulzr_host'):
+    pulzr_host = importlib.import_module(host_module)
     pkg = pathlib.Path(package)
     path = next(pkg / n for n in KINDS if (pkg / n).exists())
     manifest = json.loads(path.read_text())
@@ -51,4 +54,4 @@ def main(package, out):
 
 
 if __name__ == '__main__':
-    main(*sys.argv[1:3])
+    main(*sys.argv[1:4])
