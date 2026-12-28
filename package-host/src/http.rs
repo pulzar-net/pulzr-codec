@@ -644,6 +644,9 @@ mod tests {
         );
         assert!(has_placeholder("https://a/{{credential.k}}"));
         assert!(!has_placeholder("https://a/{{credential.}}"));
-        assert_eq!(used.into_iter().collect::<Vec<_>>(), ["7", "k1", "me"]);
+        assert_eq!(
+            used.into_iter().collect::<Vec<_>>(),
+            ["7", "bWU6Nw==", "k1", "me"]
+        );
     }
 }
