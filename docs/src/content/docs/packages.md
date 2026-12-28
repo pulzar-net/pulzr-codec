@@ -67,6 +67,30 @@ CI holds the two hosts together: pulzr_host's own tests ported one for one
 SDK built, run through both, and compared case by case
 (`package-host/conformance/`).
 
+## From Python
+
+`pulzr_package_host` is this host as a Python package (`package-host/python`,
+a PyO3 abi3 wheel built by maturin), with pulzr_host's names, so a Python
+service that runs packages moves to this runtime by changing an import:
+
+```python
+import pulzr_package_host as pulzr_host
+
+host = pulzr_host.Host(max_fuel=100_000_000)
+module = host.load(wasm, manifest_module, name='acme-gateway 1.0.0')
+instance = module.instance('org-a/acme-gateway', state=store, cache=cache)
+answer = instance.call(event, credentials={'api_key': '...'})
+rows = host.usage.drain()
+```
+
+A service's own `StateStore` and `Cache` subclasses, a requests `session`
+and its clocks are called from the host as pulzr_host calls them. A
+`MemoryState`, and an instance given no state, cache or session, stay in
+Rust. A call runs with the GIL released. The host's log goes to the
+`pulzr_host` logger. CI runs pulzr_host's own tests against it under
+pulzr_host's name, compares its answers with pulzr_host's on every SDK
+package, and measures what each costs a service in memory.
+
 ## Login recipes
 
 An integration package's manifest may carry `login`: how to sign in to a
@@ -75,5 +99,9 @@ forwarder signs in the same way: `login::run(recipe, module, credentials,
 origin, transport)` gives a `Session` (cookies and headers) to keep
 server-side and replay with `Session::apply`, and `login::expired` says when a
 proxied answer means signing in again. The forwarder brings the HTTP to the
-device (`login::Transport`). The recipe format is the SDK's
+device (`login::Transport`). A `wasm` recipe's module never holds a
+credential: its requests name them as placeholders, filled in here. A telnet
+recipe is run on the forwarder's own session: `login::telnet_plan` gives the
+prompts to wait for and the user and password to send, and
+`login::ends_with_prompt` and `login::holds` match them as literal text. The recipe format is the SDK's
 ([integration packages](https://oss.pulzr.net/pulzr-package-sdk/integration-package.html)).

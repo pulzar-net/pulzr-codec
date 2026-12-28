@@ -261,7 +261,7 @@ fn module(wasm: &[u8]) -> pulzr_package_host::Module {
 #[test]
 fn a_module_answers_a_challenge_sealed() {
     let m = module(&two_answers(
-        r#"{"login": {"requests": [{"path": "/challenge"}]}}"#,
+        r#"{"login": {"requests": [{"path": "/challenge", "headers": {"x-digest": "{{sha256hex:'n1' ':' credential.password}}"}}]}}"#,
         r#"{"login": {"session": {"cookies": true, "headers": {"x-token": "derived"}}}}"#,
     ));
     let device = Challenger::default();
@@ -285,7 +285,16 @@ fn a_module_answers_a_challenge_sealed() {
         session.headers,
         vec![("x-token".to_string(), "derived".to_string())]
     );
-    assert_eq!(device.seen.lock().unwrap()[0].path, "/challenge");
+    let seen = device.seen.lock().unwrap();
+    assert_eq!(seen[0].path, "/challenge");
+    assert_eq!(
+        seen[0].headers,
+        vec![(
+            "x-digest".to_string(),
+            "e06deb1b84c65fb82f467388e0eac8c507e1290b400ccce648500bd60660bbd2".to_string()
+        )],
+        "the placeholder filled in by the host, the module never holding the password"
+    );
 }
 
 #[test]
@@ -316,6 +325,19 @@ fn a_session_holding_a_credential_is_refused() {
     ))
     .unwrap_err();
     assert_eq!(err.0, "step 0: bad password [credential]");
+    let in_path = module(&two_answers(
+        r#"{"login": {"requests": [{"path": "/login?p={{credential.password}}"}]}}"#,
+        "{}",
+    ));
+    let err = block_on(login::run(
+        &wasm_recipe(),
+        Some(&in_path),
+        &creds("s3cret!"),
+        "https://d",
+        &Challenger::default(),
+    ))
+    .unwrap_err();
+    assert_eq!(err.0, "step 0: a path may not hold a credential");
     let elsewhere = module(&two_answers(
         r#"{"login": {"requests": [{"path": "https://evil/"}]}}"#,
         "{}",
@@ -329,4 +351,59 @@ fn a_session_holding_a_credential_is_refused() {
     ))
     .unwrap_err();
     assert!(err.0.contains("a path on the device"), "{err}");
+}
+
+#[test]
+fn a_telnet_recipe_is_planned_for_the_forwarder() {
+    let recipe = Recipe::from_value(&json!({
+        "id": "console", "credentials": ["username", "password"],
+        "telnet": {"user": "{{credential.username}}", "password": "{{credential.password}}",
+                   "failure": "Login incorrect"}
+    }))
+    .unwrap();
+    let plan = login::telnet_plan(&recipe, &creds("s3cret!")).unwrap();
+    assert_eq!(
+        (plan.user.as_str(), plan.password.as_str()),
+        ("admin", "s3cret!")
+    );
+    assert_eq!(plan.login_prompts, ["login:", "user name:"]);
+    assert_eq!(plan.password_prompts, ["password:"]);
+    assert!(login::ends_with_prompt(
+        "Welcome\r\nUser Name: ",
+        &plan.login_prompts
+    ));
+    assert!(!login::ends_with_prompt(
+        "login: admin\r\n",
+        &plan.login_prompts
+    ));
+    assert!(login::holds(
+        "\r\nlogin incorrect\r\n",
+        plan.failure.as_deref().unwrap()
+    ));
+    let err = block_on(login::run(
+        &recipe,
+        None,
+        &creds("s3cret!"),
+        "telnet://10.0.0.5",
+        &Device::default(),
+    ))
+    .unwrap_err();
+    assert!(err.0.contains("telnet_plan"), "{err}");
+    let refused = |v: Value| Recipe::from_value(&v).unwrap_err();
+    assert_eq!(
+        refused(json!({"id": "c", "credentials": ["password"],
+                       "telnet": {"user": "admin", "password": "{{credential.password}}"},
+                       "check": {"path": "/"}})),
+        "a telnet recipe has no check or expired: those are HTTP's"
+    );
+    assert_eq!(
+        refused(json!({"id": "c", "credentials": ["password"],
+                       "telnet": {"user": "admin", "password": "{{credential.pin}}"}})),
+        "telnet: password uses credential pin, which the recipe does not name"
+    );
+    assert_eq!(
+        refused(json!({"id": "c", "wasm": {},
+                       "telnet": {"user": "a", "password": "b"}})),
+        "a recipe is a form, a wasm or a telnet one, exactly one"
+    );
 }

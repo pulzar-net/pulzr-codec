@@ -32,6 +32,11 @@ pub const MAX_STEPS: usize = 16;
 pub const MAX_REQUESTS: usize = 8;
 /// The most of a response's body a capture or a module reads.
 pub const MAX_BODY: usize = 1024 * 1024;
+/// The longest prompt or reply a telnet recipe waits for.
+pub const MAX_PROMPT: usize = 64;
+/// What a telnet device asks for a user and a password with, by default.
+pub const LOGIN_PROMPTS: [&str; 2] = ["login:", "user name:"];
+pub const PASSWORD_PROMPTS: [&str; 1] = ["password:"];
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -45,13 +50,12 @@ pub struct Recipe {
     /// The fields of the manifest's `credentials` it uses; it is given no other.
     #[serde(default)]
     pub credentials: Vec<String>,
-    /// For the transport: whether to verify the device's certificate.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tls: Option<Tls>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub form: Option<Form>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wasm: Option<Map<String, Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telnet: Option<Telnet>,
     /// A request that shows the session works.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check: Option<Probe>,
@@ -60,22 +64,90 @@ pub struct Recipe {
     pub expired: Option<Expired>,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Tls {
-    #[serde(default = "yes")]
-    pub verify: bool,
-    /// SHA-256 of the device's certificate (DER), hex, when not verified.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fingerprint: Option<String>,
-}
-
 fn yes() -> bool {
     true
 }
 
 fn get() -> String {
     "GET".into()
+}
+
+/// A telnet sign-in: the user at the login prompt, the password at the
+/// password prompt, then `success` or `failure` if given. Literal text,
+/// matched case-insensitively at the end of what the device sent, never a
+/// pattern.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Telnet {
+    /// Templates, as a form's body: `{{credential.username}}`.
+    pub user: String,
+    pub password: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub success: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<String>,
+}
+
+/// A telnet recipe made ready for the forwarder's session: what to wait for
+/// and what to send, the credentials filled in.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TelnetPlan {
+    pub login_prompts: Vec<String>,
+    pub password_prompts: Vec<String>,
+    pub user: String,
+    pub password: String,
+    pub success: Option<String>,
+    pub failure: Option<String>,
+}
+
+/// Whether `received` ends with one of `prompts`, case and trailing space
+/// aside.
+pub fn ends_with_prompt(received: &str, prompts: &[String]) -> bool {
+    let r = received.trim_end().to_lowercase();
+    prompts
+        .iter()
+        .any(|p| r.ends_with(&p.trim_end().to_lowercase()))
+}
+
+/// Whether `received` holds `text`, case aside.
+pub fn holds(received: &str, text: &str) -> bool {
+    received.to_lowercase().contains(&text.to_lowercase())
+}
+
+/// `recipe`'s telnet sign-in with `creds` (only those it names), for the
+/// forwarder to run on its own session to the device.
+pub fn telnet_plan(recipe: &Recipe, creds: &Credentials) -> Result<TelnetPlan, LoginError> {
+    let creds: Credentials = creds
+        .iter()
+        .filter(|(k, _)| recipe.credentials.contains(k))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let plan = (|| {
+        recipe.validate()?;
+        let t = recipe.telnet.as_ref().ok_or("not a telnet recipe")?;
+        let none = IndexMap::new();
+        let v = Values {
+            creds: &creds,
+            vars: &none,
+        };
+        let or = |p: &Option<String>, d: &[&str]| match p {
+            Some(p) => vec![p.clone()],
+            None => d.iter().map(|s| s.to_string()).collect(),
+        };
+        Ok::<TelnetPlan, String>(TelnetPlan {
+            login_prompts: or(&t.login_prompt, &LOGIN_PROMPTS),
+            password_prompts: or(&t.password_prompt, &PASSWORD_PROMPTS),
+            user: render(&t.user, &v)?,
+            password: render(&t.password, &v)?,
+            success: t.success.clone(),
+            failure: t.failure.clone(),
+        })
+    })();
+    plan.map_err(|e| LoginError(scrub(&e, &creds)))
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -498,8 +570,17 @@ impl Recipe {
         if !ident(&self.id.replace('-', "_")) {
             return Err(format!("{:?} is not a recipe id", self.id));
         }
-        if self.form.is_some() == self.wasm.is_some() {
-            return Err("a recipe is a form or a wasm one, exactly one".into());
+        if [
+            self.form.is_some(),
+            self.wasm.is_some(),
+            self.telnet.is_some(),
+        ]
+        .iter()
+        .filter(|b| **b)
+        .count()
+            != 1
+        {
+            return Err("a recipe is a form, a wasm or a telnet one, exactly one".into());
         }
         let named = |t: &str, what: &str| -> Result<(), String> {
             for c in credentials_in(t)? {
@@ -518,6 +599,25 @@ impl Recipe {
                 Err(format!("{what} may not hold a credential"))
             }
         };
+        if let Some(t) = &self.telnet {
+            named(&t.user, "telnet: user")?;
+            named(&t.password, "telnet: password")?;
+            for (what, p) in [
+                ("login_prompt", &t.login_prompt),
+                ("password_prompt", &t.password_prompt),
+                ("success", &t.success),
+                ("failure", &t.failure),
+            ] {
+                if let Some(p) = p {
+                    if p.trim().is_empty() || p.chars().count() > MAX_PROMPT {
+                        return Err(format!("telnet: {what} is 1 to {MAX_PROMPT} characters"));
+                    }
+                }
+            }
+            if self.check.is_some() || self.expired.is_some() {
+                return Err("a telnet recipe has no check or expired: those are HTTP's".into());
+            }
+        }
         if let Some(form) = &self.form {
             if form.steps.is_empty() || form.steps.len() > MAX_STEPS {
                 return Err(format!("a form has 1 to {MAX_STEPS} steps"));
@@ -671,6 +771,20 @@ fn scrub(text: &str, creds: &Credentials) -> String {
     t
 }
 
+/// A device's response as the module reads it: any credential it echoes
+/// replaced, as `pz.http` replaces it.
+fn scrub_value(v: Value, creds: &Credentials) -> Value {
+    match v {
+        Value::String(s) => Value::String(scrub(&s, creds)),
+        Value::Object(m) => Value::Object(
+            m.into_iter()
+                .map(|(k, v)| (k, scrub_value(v, creds)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
 fn refuse_credentials(s: &Session, creds: &Credentials) -> Result<(), String> {
     let all = secrets(creds);
     let holds = |v: &str| all.iter().any(|x| v.contains(x.as_str()));
@@ -711,7 +825,11 @@ pub async fn run<T: Transport>(
                 let m = module.ok_or("a wasm recipe needs the package's module")?;
                 run_wasm(&recipe.id, m, &creds, origin, t).await?
             }
-            _ => unreachable!("validated"),
+            _ => {
+                return Err(
+                    "a telnet recipe is run on the forwarder's own session (telnet_plan)".into(),
+                );
+            }
         };
         refuse_credentials(&session, &creds)?;
         if let Some(p) = &recipe.check {
@@ -1047,9 +1165,14 @@ async fn run_wasm<T: Transport>(
     let mut sealed = SealedInstance::new(m).map_err(|e| format!("the module: {e:#}"))?;
     let mut jar = Jar::default();
     let mut responses: Vec<Value> = Vec::new();
+    // The module is told which credentials there are, never what they hold:
+    // its requests name them as placeholders, filled in here.
+    let names: Vec<&String> = creds.keys().collect();
+    let none = IndexMap::new();
+    let values = Values { creds, vars: &none };
     for step in 0..MAX_STEPS {
         let event = json!({"event": "login", "recipe": id, "origin": origin,
-                           "credentials": creds, "step": step, "responses": responses});
+                           "credentials": names, "step": step, "responses": responses});
         let answer = sealed.call(&event).map_err(|e| {
             format!(
                 "step {step}: the module failed: {}",
@@ -1071,6 +1194,24 @@ async fn run_wasm<T: Transport>(
             LoginAnswer::Requests(reqs) => {
                 responses.clear();
                 for mut r in reqs {
+                    if !credentials_in(&r.path)
+                        .map_err(|e| format!("step {step}: {e}"))?
+                        .is_empty()
+                    {
+                        return Err(format!("step {step}: a path may not hold a credential"));
+                    }
+                    for (_, v) in r.headers.iter_mut() {
+                        *v = render(v, &values).map_err(|e| format!("step {step}: {e}"))?;
+                    }
+                    if let Some(b) = r.body.take() {
+                        let text = String::from_utf8(b)
+                            .map_err(|_| format!("step {step}: a login request's body is text"))?;
+                        r.body = Some(
+                            render(&text, &values)
+                                .map_err(|e| format!("step {step}: {e}"))?
+                                .into_bytes(),
+                        );
+                    }
                     if let Some(c) = jar.header() {
                         if !r
                             .headers
@@ -1082,7 +1223,7 @@ async fn run_wasm<T: Transport>(
                     }
                     let resp = t.send(r).await.map_err(|e| format!("step {step}: {e}"))?;
                     jar.absorb(&resp);
-                    responses.push(response_value(&resp));
+                    responses.push(scrub_value(response_value(&resp), creds));
                 }
             }
         }
