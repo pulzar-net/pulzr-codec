@@ -663,6 +663,7 @@ fn rotate_recipe() -> Value {
                        "capture": {"csrf": {"from": "body", "after": "csrf=", "before": ";"}}}],
             "session": {"cookies": true}
         },
+        "check": {"path": "/status"},
         "rotate": {
             "steps": [{"method": "POST", "path": "/password",
                        "body": "old={{urlenc:credential.password}}&new={{urlenc:credential.new_password}}&csrf={{var.csrf}}",
@@ -681,6 +682,7 @@ fn a_rotation_runs_in_the_session_with_the_new_password() {
             r.headers.iter().find(|(k, _)| k == "cookie"),
         ) {
             ("/login", _) => answer(200, &[("Set-Cookie", "SID=abc")], "csrf=c1;"),
+            ("/status", Some((_, c))) if c == "SID=abc" => answer(200, &[], "{}"),
             ("/password", Some((_, c))) if c == "SID=abc" => {
                 let sent = String::from_utf8(r.body.clone().unwrap()).unwrap();
                 if sent == "old=s3cret%21&new=N3w-pass_word.1&csrf=c1" {
@@ -741,6 +743,12 @@ fn a_rotation_is_checked() {
     assert_eq!(
         refused(|v| v["credentials"] = json!(["username", "password", "new_password"])),
         "new_password is the platform's to make, not a credential a recipe names"
+    );
+    assert_eq!(
+        refused(|v| {
+            v.as_object_mut().unwrap().remove("check");
+        }),
+        "rotate needs a check: it proves the new password"
     );
     assert_eq!(
         refused(|v| v["rotate"]["steps"] = json!([])),

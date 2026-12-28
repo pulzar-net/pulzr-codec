@@ -803,6 +803,9 @@ impl Recipe {
             if self.form.is_none() {
                 return Err("rotate is for form recipes only".into());
             }
+            if self.check.is_none() {
+                return Err("rotate needs a check: it proves the new password".into());
+            }
             if r.steps.is_empty() || r.steps.len() > MAX_STEPS {
                 return Err(format!("rotate has 1 to {MAX_STEPS} steps"));
             }
