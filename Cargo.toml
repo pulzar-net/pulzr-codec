@@ -8,6 +8,9 @@ repository = "https://github.com/pulzar-net/pulzr-codec"
 publish = false
 
 [workspace]
+# The package host shares this lockfile, so codecs and packages run on one
+# wasmtime.
+members = ["package-host", "package-host/python/rust"]
 exclude = ["engine", "examples/native-sample"]
 
 [dependencies]

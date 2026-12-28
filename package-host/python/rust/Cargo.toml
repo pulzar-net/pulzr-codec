@@ -1,0 +1,19 @@
+# pulzr_package_host._core: pulzr-package-host for Python, a thin layer the
+# Python package wraps. Built by maturin (../pyproject.toml), never published
+# to crates.io.
+[package]
+name = "pulzr-package-host-py"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+name = "_core"
+crate-type = ["cdylib"]
+
+[dependencies]
+pulzr-package-host = { path = "../.." }
+pyo3 = { version = "0.30", features = ["abi3-py311", "extension-module"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+log = "0.4"

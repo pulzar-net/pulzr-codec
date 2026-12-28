@@ -21,6 +21,7 @@ export default [
 		label: 'Running it',
 		items: [
 			{ label: 'The service', slug: 'service' },
+			{ label: 'Extension modules', slug: 'packages' },
 			{ label: 'Deploying', slug: 'deploying' },
 			{ label: 'Security', slug: 'security' },
 		],

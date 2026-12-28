@@ -328,6 +328,27 @@ limit, and takes 4.2 ms with `pulzr.*`; 1.4 MB takes 46.8 ms.
 On macOS the resident figures are higher: wasmtime's copy-on-write memory
 images need Linux's memfd.
 
+## Extension modules
+
+[`package-host/`](package-host) is `pulzr-package-host`, the host for
+[pulzr-package-sdk](https://github.com/pulzar-net/pulzr-package-sdk)
+extension modules: gateway support packages, carrier drivers and
+integrations. It is the SDK's Python host, `pulzr_host`, in Rust, on the same
+wasmtime as the codecs (one lockfile, two engines: codecs are bounded by
+epochs, packages by fuel, which is what metering bills): the ABI, the limits,
+the `pz` host functions, the metering and the breaker, call for call. It also
+runs the login recipes integration packages carry for device web UIs.
+
+```sh
+cargo build --release -p pulzr-package-host
+./target/release/pulzr-package-host test path/to/package   # tests/*.jsonl, as pulzr-pkg test runs them
+```
+
+CI holds it to `pulzr_host`: pulzr_host's own tests, ported one for one, and
+the SDK's packages run through both hosts with every answer and metering
+field compared. [Extension modules](https://oss.pulzr.net/pulzr-codec/packages.html)
+has the rest.
+
 ## Building
 
 ```sh
