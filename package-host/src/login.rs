@@ -72,6 +72,9 @@ pub struct Recipe {
     /// The request that ends a session, sent as the forwarder closes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logout: Option<Logout>,
+    /// How a form recipe's device takes a new password.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotate: Option<Rotate>,
 }
 
 fn yes() -> bool {
@@ -293,6 +296,43 @@ pub struct Cookie {
     pub value: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+}
+
+/// The credential a rotation's steps name for the password it sets: made by
+/// the platform, never declared, always secret.
+pub const NEW_PASSWORD: &str = "new_password";
+
+/// A form recipe's `rotate`: steps run in a signed-in session, with its
+/// captured values and `{{credential.new_password}}`, and the password to make.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rotate {
+    pub steps: Vec<Step>,
+    #[serde(default)]
+    pub password: PasswordRule,
+}
+
+/// What a rotation's new password is made as.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PasswordRule {
+    #[serde(default = "password_length")]
+    pub length: u32,
+    #[serde(default)]
+    pub symbols: bool,
+}
+
+fn password_length() -> u32 {
+    24
+}
+
+impl Default for PasswordRule {
+    fn default() -> Self {
+        PasswordRule {
+            length: password_length(),
+            symbols: false,
+        }
+    }
 }
 
 /// A recipe's `logout`: from captured values only, never a credential.
@@ -627,6 +667,65 @@ impl Recipe {
     }
 
     /// What the platform refuses in a recipe beyond its schema.
+    /// A form's or a rotation's steps; `extra` is a credential the platform
+    /// gives them besides those the recipe names.
+    fn check_steps(&self, steps: &[Step], prefix: &str, extra: Option<&str>) -> Result<(), String> {
+        let named = |t: &str, what: &str| -> Result<(), String> {
+            for c in credentials_in(t)? {
+                if !self.credentials.contains(&c) && Some(c.as_str()) != extra {
+                    return Err(format!(
+                        "{what} uses credential {c}, which the recipe does not name"
+                    ));
+                }
+            }
+            Ok(())
+        };
+        let no_credential = |t: &str, what: &str| -> Result<(), String> {
+            if credentials_in(t)?.is_empty() {
+                Ok(())
+            } else {
+                Err(format!("{what} may not hold a credential"))
+            }
+        };
+        for (i, s) in steps.iter().enumerate() {
+            let at = format!("{prefix}step {i}");
+            if !crate::http::METHODS.contains(&s.method.as_str()) {
+                return Err(format!("{at}: {} is not a method a recipe uses", s.method));
+            }
+            if !is_path(&s.path) {
+                return Err(format!(
+                    "{at}: path is a path on the device, starting with /"
+                ));
+            }
+            no_credential(&s.path, &format!("{at}: path"))?;
+            for v in s.headers.values() {
+                named(v, &format!("{at}: a header"))?;
+            }
+            if let Some(b) = &s.body {
+                named(b, &format!("{at}: body"))?;
+            }
+            for (name, c) in &s.capture {
+                if !ident(name) {
+                    return Err(format!("{at}: {name:?} is not a capture's name"));
+                }
+                let ok = match c.from.as_str() {
+                    "body" => c.after.is_some() && c.before.is_some(),
+                    "json" => c.pointer.is_some(),
+                    "header" | "cookie" => c.name.is_some(),
+                    "location" => c.after.is_some() == c.before.is_some(),
+                    _ => false,
+                };
+                if !ok {
+                    return Err(format!(
+                        "{at}: capture {name}: body takes after and before, json a pointer, \
+                         header and cookie a name, location after and before or neither"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if !ident(&self.id.replace('-', "_")) {
             return Err(format!("{:?} is not a recipe id", self.id));
@@ -683,42 +782,7 @@ impl Recipe {
             if form.steps.is_empty() || form.steps.len() > MAX_STEPS {
                 return Err(format!("a form has 1 to {MAX_STEPS} steps"));
             }
-            for (i, s) in form.steps.iter().enumerate() {
-                let at = format!("step {i}");
-                if !crate::http::METHODS.contains(&s.method.as_str()) {
-                    return Err(format!("{at}: {} is not a method a recipe uses", s.method));
-                }
-                if !is_path(&s.path) {
-                    return Err(format!(
-                        "{at}: path is a path on the device, starting with /"
-                    ));
-                }
-                no_credential(&s.path, &format!("{at}: path"))?;
-                for v in s.headers.values() {
-                    named(v, &format!("{at}: a header"))?;
-                }
-                if let Some(b) = &s.body {
-                    named(b, &format!("{at}: body"))?;
-                }
-                for (name, c) in &s.capture {
-                    if !ident(name) {
-                        return Err(format!("{at}: {name:?} is not a capture's name"));
-                    }
-                    let ok = match c.from.as_str() {
-                        "body" => c.after.is_some() && c.before.is_some(),
-                        "json" => c.pointer.is_some(),
-                        "header" | "cookie" => c.name.is_some(),
-                        "location" => c.after.is_some() == c.before.is_some(),
-                        _ => false,
-                    };
-                    if !ok {
-                        return Err(format!(
-                            "{at}: capture {name}: body takes after and before, json a pointer, \
-                             header and cookie a name, location after and before or neither"
-                        ));
-                    }
-                }
-            }
+            self.check_steps(&form.steps, "", None)?;
             for v in form.session.headers.values() {
                 no_credential(v, "a session header")?;
                 parse_template(v)?;
@@ -729,6 +793,23 @@ impl Recipe {
                 return Err("check: path is a path on the device, starting with /".into());
             }
             no_credential(&p.path, "check: path")?;
+        }
+        if self.credentials.iter().any(|c| c == NEW_PASSWORD) {
+            return Err(format!(
+                "{NEW_PASSWORD} is the platform's to make, not a credential a recipe names"
+            ));
+        }
+        if let Some(r) = &self.rotate {
+            if self.form.is_none() {
+                return Err("rotate is for form recipes only".into());
+            }
+            if r.steps.is_empty() || r.steps.len() > MAX_STEPS {
+                return Err(format!("rotate has 1 to {MAX_STEPS} steps"));
+            }
+            self.check_steps(&r.steps, "rotate: ", Some(NEW_PASSWORD))?;
+            if !(12..=64).contains(&r.password.length) {
+                return Err("rotate: password.length is 12 to 64".into());
+            }
         }
         if let Some(l) = &self.logout {
             if self.telnet.is_some() {
@@ -1018,19 +1099,24 @@ pub async fn run<T: Transport>(
     out.map_err(|e| LoginError(scrub_all(&e, &creds, &secrets)))
 }
 
-async fn run_form<T: Transport>(
-    form: &Form,
+/// Runs `steps` in order, capturing into `vars` and keeping cookies in `jar`;
+/// `extra` headers go on every request that does not set its own.
+#[allow(clippy::too_many_arguments)]
+async fn run_steps<T: Transport>(
+    steps: &[Step],
+    prefix: &str,
     creds: &Credentials,
     secrets: &Secrets,
+    vars: &mut IndexMap<String, String>,
+    jar: &mut Jar,
+    extra: &[(String, String)],
     t: &T,
-) -> Result<Session, String> {
-    let mut vars: IndexMap<String, String> = IndexMap::new();
-    let mut jar = Jar::default();
-    for (i, s) in form.steps.iter().enumerate() {
-        let at = format!("step {i}");
+) -> Result<(), String> {
+    for (i, s) in steps.iter().enumerate() {
+        let at = format!("{prefix}step {i}");
         let v = Values {
             creds,
-            vars: &vars,
+            vars: &*vars,
             secrets,
         };
         let path = render(&s.path, &v).map_err(|e| format!("{at}: {e}"))?;
@@ -1051,6 +1137,11 @@ async fn run_form<T: Transport>(
                 .any(|(k, _)| k.eq_ignore_ascii_case("cookie"))
             {
                 headers.push(("cookie".into(), c));
+            }
+        }
+        for (k, h) in extra {
+            if !headers.iter().any(|(n, _)| n.eq_ignore_ascii_case(k)) {
+                headers.push((k.clone(), h.clone()));
             }
         }
         let body = match &s.body {
@@ -1091,11 +1182,23 @@ async fn run_form<T: Transport>(
             return Err(format!("{at}: the device refused the sign-in"));
         }
         for (name, c) in &s.capture {
-            let got = capture(c, &r, &jar)
-                .ok_or_else(|| format!("{at}: nothing to capture as {name}"))?;
+            let got =
+                capture(c, &r, jar).ok_or_else(|| format!("{at}: nothing to capture as {name}"))?;
             vars.insert(name.clone(), got);
         }
     }
+    Ok(())
+}
+
+async fn run_form<T: Transport>(
+    form: &Form,
+    creds: &Credentials,
+    secrets: &Secrets,
+    t: &T,
+) -> Result<Session, String> {
+    let mut vars: IndexMap<String, String> = IndexMap::new();
+    let mut jar = Jar::default();
+    run_steps(&form.steps, "", creds, secrets, &mut vars, &mut jar, &[], t).await?;
     let v = Values {
         creds,
         vars: &vars,
@@ -1117,6 +1220,48 @@ async fn run_form<T: Transport>(
             .filter(|(_, v)| !secrets.holds(v))
             .collect(),
     })
+}
+
+/// Runs `recipe`'s `rotate` steps in `session`, signed in with `creds`, with
+/// `new_password` as `{{credential.new_password}}`: always secret, never
+/// declared. The caller then signs in afresh with the new password in place
+/// of the old (and the recipe's check) to prove it took.
+pub async fn rotate<T: Transport>(
+    recipe: &Recipe,
+    creds: &Credentials,
+    new_password: &str,
+    session: &Session,
+    t: &T,
+) -> Result<(), LoginError> {
+    let mut creds: Credentials = creds
+        .iter()
+        .filter(|(k, _)| recipe.credentials.contains(k))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    creds.insert(NEW_PASSWORD.into(), Value::String(new_password.into()));
+    let secrets = Secrets::new(recipe, &creds);
+    let out = async {
+        recipe.validate()?;
+        let r = recipe.rotate.as_ref().ok_or("the recipe has no rotate")?;
+        let mut vars = session.vars.clone();
+        let mut jar = Jar::default();
+        for c in &session.cookies {
+            jar.0.insert(c.name.clone(), c.clone());
+        }
+        run_steps(
+            &r.steps,
+            "rotate: ",
+            &creds,
+            &secrets,
+            &mut vars,
+            &mut jar,
+            &session.headers,
+            t,
+        )
+        .await
+    }
+    .await;
+    out.map_err(|e| LoginError(scrub_all(&e, &creds, &secrets)))
 }
 
 /// The request that ends `session`, for the forwarder to send as it closes

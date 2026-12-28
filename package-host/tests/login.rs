@@ -654,3 +654,103 @@ fn json_escapes_text_for_a_json_string_and_is_kept_out_too() {
     .unwrap_err();
     assert_eq!(err.0, "the session holds a credential; refused");
 }
+
+fn rotate_recipe() -> Value {
+    json!({
+        "id": "web", "credentials": ["username", "password"],
+        "form": {
+            "steps": [{"method": "POST", "path": "/login", "body": "p={{urlenc:credential.password}}",
+                       "capture": {"csrf": {"from": "body", "after": "csrf=", "before": ";"}}}],
+            "session": {"cookies": true}
+        },
+        "rotate": {
+            "steps": [{"method": "POST", "path": "/password",
+                       "body": "old={{urlenc:credential.password}}&new={{urlenc:credential.new_password}}&csrf={{var.csrf}}",
+                       "expect": {"status": [200], "not_body": "rejected"}}],
+            "password": {"length": 16}
+        }
+    })
+}
+
+#[test]
+fn a_rotation_runs_in_the_session_with_the_new_password() {
+    let recipe = Recipe::from_value(&rotate_recipe()).unwrap();
+    let device = Answers(|r| {
+        match (
+            r.path.as_str(),
+            r.headers.iter().find(|(k, _)| k == "cookie"),
+        ) {
+            ("/login", _) => answer(200, &[("Set-Cookie", "SID=abc")], "csrf=c1;"),
+            ("/password", Some((_, c))) if c == "SID=abc" => {
+                let sent = String::from_utf8(r.body.clone().unwrap()).unwrap();
+                if sent == "old=s3cret%21&new=N3w-pass_word.1&csrf=c1" {
+                    answer(200, &[], "done")
+                } else {
+                    answer(200, &[], "rejected")
+                }
+            }
+            _ => answer(401, &[], ""),
+        }
+    });
+    let session = block_on(login::run(
+        &recipe,
+        None,
+        &creds("s3cret!"),
+        "https://10.0.0.5",
+        &device,
+    ))
+    .unwrap();
+    block_on(login::rotate(
+        &recipe,
+        &creds("s3cret!"),
+        "N3w-pass_word.1",
+        &session,
+        &device,
+    ))
+    .unwrap();
+    let err = block_on(login::rotate(
+        &recipe,
+        &creds("s3cret!"),
+        "Other-pass_word.2",
+        &session,
+        &device,
+    ))
+    .unwrap_err();
+    assert_eq!(err.0, "rotate: step 0: the device refused the sign-in");
+}
+
+#[test]
+fn a_rotation_is_checked() {
+    let refused = |edit: fn(&mut Value)| {
+        let mut v = rotate_recipe();
+        edit(&mut v);
+        Recipe::from_value(&v).unwrap_err()
+    };
+    assert_eq!(
+        refused(|v| v["rotate"]["password"]["length"] = json!(8)),
+        "rotate: password.length is 12 to 64"
+    );
+    assert_eq!(
+        refused(|v| v["rotate"]["steps"][0]["path"] = json!("/p?n={{credential.new_password}}")),
+        "rotate: step 0: path may not hold a credential"
+    );
+    assert_eq!(
+        refused(|v| v["form"]["steps"][0]["body"] = json!("p={{credential.new_password}}")),
+        "step 0: body uses credential new_password, which the recipe does not name"
+    );
+    assert_eq!(
+        refused(|v| v["credentials"] = json!(["username", "password", "new_password"])),
+        "new_password is the platform's to make, not a credential a recipe names"
+    );
+    assert_eq!(
+        refused(|v| v["rotate"]["steps"] = json!([])),
+        "rotate has 1 to 16 steps"
+    );
+    let mut wasm = rotate_recipe();
+    let rotate = wasm["rotate"].clone();
+    wasm = json!({"id": "admin", "credentials": ["password"], "wasm": {}, "rotate": rotate});
+    assert_eq!(
+        Recipe::from_value(&wasm).unwrap_err(),
+        "rotate is for form recipes only"
+    );
+}

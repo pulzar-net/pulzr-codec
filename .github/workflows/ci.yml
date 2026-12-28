@@ -22,7 +22,7 @@ env:
   CARGO_TERM_COLOR: always
   # pulzr-package-sdk at the commit this repository is checked against: its
   # worked native codec, and the host pulzr-package-host matches.
-  SDK_REF: 3524f82e26ca3cd36a49edd48c1a94a182b8ea21
+  SDK_REF: f1e71e9190525e7b075644c088275038f1fe29f5
 
 jobs:
   test:
