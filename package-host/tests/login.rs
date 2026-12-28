@@ -74,8 +74,9 @@ impl Transport for Device {
     }
 }
 
-fn creds(password: &str) -> Map<String, Value> {
-    json!({"username": "admin", "password": password, "unrelated": "do-not-send"})
+/// A test device's sign-in fields: `given` is what its form is sent.
+fn creds(given: &str) -> Map<String, Value> {
+    json!({"username": "admin", "password": given, "unrelated": "do-not-send"})
         .as_object()
         .unwrap()
         .clone()

@@ -203,6 +203,37 @@ pub fn check_integration_answer(event: &Value, answer: &Map<String, Value>) -> V
     vec![]
 }
 
+/// What the platform refuses in an integration's login recipes beyond their
+/// schema: [`crate::login::Recipe::validate`]'s, a second recipe by one id, a
+/// credential the manifest does not declare, a wasm recipe without a module.
+pub fn check_recipes(manifest: &Value) -> Vec<String> {
+    let recipes = match crate::login::Recipe::all(manifest) {
+        Ok(r) => r,
+        Err(e) => return vec![e],
+    };
+    let fields = manifest
+        .pointer("/credentials/properties")
+        .and_then(Value::as_object);
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (i, r) in recipes.iter().enumerate() {
+        if !seen.insert(r.id.as_str()) {
+            out.push(format!("login/{i}: a second recipe {}", r.id));
+        }
+        for c in &r.credentials {
+            if !fields.is_some_and(|f| f.contains_key(c)) {
+                out.push(format!(
+                    "login/{i}: names credential {c}, which credentials does not declare"
+                ));
+            }
+        }
+        if r.wasm.is_some() && !manifest.get("module").is_some_and(Value::is_object) {
+            out.push(format!("login/{i}: a wasm recipe needs the module"));
+        }
+    }
+    out
+}
+
 /// `got` holds everything `want` says (lists in order, objects by key).
 pub fn matches(want: &Value, got: &Value) -> bool {
     match want {
@@ -257,6 +288,13 @@ pub fn run(dir: &Path, opts: &Options, out: &mut dyn Write) -> Result<(usize, us
                 "{key}.limits.fuel {fuel} is past the platform's {MAX_FUEL}; calls get the platform's"
             ));
         }
+    }
+    if kind == "integration" {
+        problems.extend(
+            check_recipes(&manifest)
+                .into_iter()
+                .map(|p| format!("{}: {p}", path.display())),
+        );
     }
     if !problems.is_empty() {
         return Err(problems.join("\n"));
