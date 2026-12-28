@@ -1,0 +1,1115 @@
+//! Login recipes: how to sign in to a device's own web UI, from an
+//! integration package's manifest (`login`, pulzr-package-sdk's
+//! `integration.schema.json`), run here so that every forwarder signs in the
+//! same way.
+//!
+//! A recipe is either declarative (`form`: steps on the device's origin,
+//! values captured from one step and used in the next, then the session to
+//! replay) or the package's own module (`wasm`: a sealed `login` event for
+//! schemes a recipe cannot say). The forwarder brings the HTTP ([`Transport`],
+//! bound to the device's origin) and the credentials the recipe names; it gets
+//! back a [`Session`] to keep server-side and replay, and asks [`expired`]
+//! whether a proxied answer means signing in again.
+//!
+//! The module sees the credentials in a `login` event, so a login runs in an
+//! instance of its own, made for it and dropped after it: `pz.log`,
+//! `pz.state` and `pz.http` are linked but inert (nothing is logged, kept or
+//! sent anywhere but the origin), requests go only to the origin, by path,
+//! and a session holding a credential is refused.
+
+use crate::pyjson::{self, str_of};
+use crate::{Credentials, Module, system_clock};
+use base64::Engine as _;
+use indexmap::IndexMap;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use std::future::Future;
+use wasmtime::{Caller, Linker, Store, StoreLimits, StoreLimitsBuilder, format_err};
+
+/// The most steps a recipe has, and a module may take.
+pub const MAX_STEPS: usize = 16;
+/// The most requests a module asks for at once.
+pub const MAX_REQUESTS: usize = 8;
+/// The most of a response's body a capture or a module reads.
+pub const MAX_BODY: usize = 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Recipe {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Which of a device's web servers it is for; the forwarder picks.
+    #[serde(default, rename = "match", skip_serializing_if = "Option::is_none")]
+    pub matches: Option<Value>,
+    /// The fields of the manifest's `credentials` it uses; it is given no other.
+    #[serde(default)]
+    pub credentials: Vec<String>,
+    /// For the transport: whether to verify the device's certificate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<Tls>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub form: Option<Form>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wasm: Option<Map<String, Value>>,
+    /// A request that shows the session works.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<Probe>,
+    /// How a proxied answer shows the session is gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expired: Option<Expired>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Tls {
+    #[serde(default = "yes")]
+    pub verify: bool,
+    /// SHA-256 of the device's certificate (DER), hex, when not verified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn get() -> String {
+    "GET".into()
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Form {
+    pub steps: Vec<Step>,
+    #[serde(default)]
+    pub session: SessionSpec,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Step {
+    #[serde(default = "get")]
+    pub method: String,
+    pub path: String,
+    #[serde(default)]
+    pub headers: IndexMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub capture: IndexMap<String, Capture>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect: Option<Expect>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Capture {
+    /// `body`, `json`, `header`, `cookie` or `location`.
+    pub from: String,
+    /// The text between `after` and `before` (`body`, `header`, `location`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<String>,
+    /// RFC 6901, for `json`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pointer: Option<String>,
+    /// The header's or cookie's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Expect {
+    #[serde(default)]
+    pub status: Vec<u16>,
+    /// A cookie of this name is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cookie: Option<String>,
+    /// The body says this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    /// The body does not say this (a "wrong password" page).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_body: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionSpec {
+    /// Replay the cookies the steps were given.
+    #[serde(default = "yes")]
+    pub cookies: bool,
+    /// Headers to replay, from captured values (`{{var.x}}`), never a credential.
+    #[serde(default)]
+    pub headers: IndexMap<String, String>,
+}
+
+impl Default for SessionSpec {
+    fn default() -> Self {
+        SessionSpec {
+            cookies: true,
+            headers: IndexMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Probe {
+    #[serde(default = "get")]
+    pub method: String,
+    pub path: String,
+    /// Default: any of 200 to 299.
+    #[serde(default)]
+    pub status: Vec<u16>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Expired {
+    #[serde(default)]
+    pub status: Vec<u16>,
+    /// A redirect whose Location says this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    /// A body that says this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+}
+
+/// A request on the device's origin: a path, never a URL.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct LoginRequest {
+    pub method: String,
+    pub path: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Option<Vec<u8>>,
+}
+
+/// One header line per pair (two `set-cookie` lines are two pairs).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoginResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+/// The forwarder's HTTP to the device's origin. Redirects are not followed.
+pub trait Transport {
+    fn send(&self, req: LoginRequest)
+    -> impl Future<Output = Result<LoginResponse, String>> + Send;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Cookie {
+    pub name: String,
+    pub value: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+/// What the forwarder keeps and replays on every proxied request.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Session {
+    pub cookies: Vec<Cookie>,
+    pub headers: Vec<(String, String)>,
+}
+
+impl Session {
+    /// Adds the session to a proxied request's headers (its `cookie` joined
+    /// to any the request has).
+    pub fn apply(&self, headers: &mut Vec<(String, String)>) {
+        if !self.cookies.is_empty() {
+            let mine = self
+                .cookies
+                .iter()
+                .map(|c| format!("{}={}", c.name, c.value))
+                .collect::<Vec<_>>()
+                .join("; ");
+            match headers
+                .iter_mut()
+                .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+            {
+                Some((_, v)) => {
+                    v.push_str("; ");
+                    v.push_str(&mine);
+                }
+                None => headers.push(("cookie".into(), mine)),
+            }
+        }
+        for (k, v) in &self.headers {
+            headers.retain(|(h, _)| !h.eq_ignore_ascii_case(k));
+            headers.push((k.clone(), v.clone()));
+        }
+    }
+}
+
+/// Why signing in failed, worded without the response's body and with every
+/// credential replaced by `[credential]`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoginError(pub String);
+
+impl std::fmt::Display for LoginError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for LoginError {}
+
+// -- templates -----------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+enum Term {
+    Credential(String),
+    Var(String),
+    Literal(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Func {
+    Md5Hex,
+    Sha1Hex,
+    Sha256Hex,
+    B64,
+    UrlEnc,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Expr {
+    Terms(Vec<Term>),
+    Basic(String, String),
+    Apply(Func, Box<Expr>),
+}
+
+fn ident(s: &str) -> bool {
+    let b = s.as_bytes();
+    !b.is_empty()
+        && b.len() <= 64
+        && (b[0].is_ascii_lowercase() || b[0] == b'_')
+        && b.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_')
+}
+
+fn parse_expr(s: &str) -> Result<Expr, String> {
+    let s = s.trim();
+    if let Some(rest) = s.strip_prefix("basic:") {
+        if let Some((u, p)) = rest.split_once(':') {
+            if ident(u) && ident(p) {
+                return Ok(Expr::Basic(u.into(), p.into()));
+            }
+        }
+    }
+    for (name, f) in [
+        ("md5hex:", Func::Md5Hex),
+        ("sha1hex:", Func::Sha1Hex),
+        ("sha256hex:", Func::Sha256Hex),
+        ("b64:", Func::B64),
+        ("urlenc:", Func::UrlEnc),
+    ] {
+        if let Some(rest) = s.strip_prefix(name) {
+            return Ok(Expr::Apply(f, Box::new(parse_expr(rest)?)));
+        }
+    }
+    let mut terms = Vec::new();
+    let mut rest = s;
+    while !rest.is_empty() {
+        if let Some(r) = rest.strip_prefix('\'') {
+            let end = r.find('\'').ok_or("a literal without its closing '")?;
+            terms.push(Term::Literal(r[..end].into()));
+            rest = r[end + 1..].trim_start();
+            continue;
+        }
+        let end = rest.find(' ').unwrap_or(rest.len());
+        let word = &rest[..end];
+        rest = rest[end..].trim_start();
+        if let Some(n) = word.strip_prefix("credential.").filter(|n| ident(n)) {
+            terms.push(Term::Credential(n.into()));
+        } else if let Some(n) = word.strip_prefix("var.").filter(|n| ident(n)) {
+            terms.push(Term::Var(n.into()));
+        } else {
+            return Err(format!("{{{{{s}}}}} is not a placeholder"));
+        }
+    }
+    if terms.is_empty() {
+        return Err("an empty placeholder".into());
+    }
+    Ok(Expr::Terms(terms))
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Piece {
+    Text(String),
+    Expr(Expr),
+}
+
+fn parse_template(t: &str) -> Result<Vec<Piece>, String> {
+    let mut out = Vec::new();
+    let mut rest = t;
+    while let Some(i) = rest.find("{{") {
+        if i > 0 {
+            out.push(Piece::Text(rest[..i].into()));
+        }
+        let after = &rest[i + 2..];
+        let end = after
+            .find("}}")
+            .ok_or_else(|| format!("{t}: a placeholder without its }}}}"))?;
+        out.push(Piece::Expr(parse_expr(&after[..end])?));
+        rest = &after[end + 2..];
+    }
+    if !rest.is_empty() {
+        out.push(Piece::Text(rest.into()));
+    }
+    Ok(out)
+}
+
+fn names_credential(e: &Expr, out: &mut Vec<String>) {
+    match e {
+        Expr::Terms(ts) => out.extend(ts.iter().filter_map(|t| match t {
+            Term::Credential(n) => Some(n.clone()),
+            _ => None,
+        })),
+        Expr::Basic(u, p) => out.extend([u.clone(), p.clone()]),
+        Expr::Apply(_, e) => names_credential(e, out),
+    }
+}
+
+/// The credentials a template names.
+fn credentials_in(t: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for p in parse_template(t)? {
+        if let Piece::Expr(e) = p {
+            names_credential(&e, &mut out);
+        }
+    }
+    Ok(out)
+}
+
+fn urlenc(b: &[u8]) -> String {
+    let mut out = String::new();
+    for c in b {
+        if c.is_ascii_alphanumeric() || b"-._~".contains(c) {
+            out.push(*c as char);
+        } else {
+            out.push_str(&format!("%{c:02X}"));
+        }
+    }
+    out
+}
+
+struct Values<'a> {
+    creds: &'a Credentials,
+    vars: &'a IndexMap<String, String>,
+}
+
+fn eval(e: &Expr, v: &Values<'_>) -> Result<Vec<u8>, String> {
+    use sha2::Digest;
+    Ok(match e {
+        Expr::Terms(ts) => {
+            let mut out = Vec::new();
+            for t in ts {
+                match t {
+                    Term::Credential(n) => out.extend(
+                        str_of(v.creds.get(n).ok_or_else(|| format!("no credential {n}"))?)
+                            .into_bytes(),
+                    ),
+                    Term::Var(n) => out.extend(
+                        v.vars
+                            .get(n)
+                            .ok_or_else(|| format!("nothing captured as {n}"))?
+                            .as_bytes(),
+                    ),
+                    Term::Literal(s) => out.extend(s.as_bytes()),
+                }
+            }
+            out
+        }
+        Expr::Basic(u, p) => {
+            let get = |n: &String| {
+                v.creds
+                    .get(n)
+                    .map(str_of)
+                    .ok_or_else(|| format!("no credential {n}"))
+            };
+            base64::engine::general_purpose::STANDARD
+                .encode(format!("{}:{}", get(u)?, get(p)?))
+                .into_bytes()
+        }
+        Expr::Apply(f, inner) => {
+            let x = eval(inner, v)?;
+            match f {
+                Func::Md5Hex => hex::encode(md5::Md5::digest(&x)).into_bytes(),
+                Func::Sha1Hex => hex::encode(sha1::Sha1::digest(&x)).into_bytes(),
+                Func::Sha256Hex => hex::encode(sha2::Sha256::digest(&x)).into_bytes(),
+                Func::B64 => base64::engine::general_purpose::STANDARD
+                    .encode(&x)
+                    .into_bytes(),
+                Func::UrlEnc => urlenc(&x).into_bytes(),
+            }
+        }
+    })
+}
+
+fn render(t: &str, v: &Values<'_>) -> Result<String, String> {
+    let mut out = Vec::new();
+    for p in parse_template(t)? {
+        match p {
+            Piece::Text(s) => out.extend(s.into_bytes()),
+            Piece::Expr(e) => out.extend(eval(&e, v)?),
+        }
+    }
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+// -- checking a recipe -----------------------------------------------------------------
+
+fn is_path(p: &str) -> bool {
+    p.starts_with('/') && !p.starts_with("//") && !p.contains(['\r', '\n'])
+}
+
+impl Recipe {
+    /// Reads a recipe from a manifest's `login` array.
+    pub fn from_value(v: &Value) -> Result<Recipe, String> {
+        let r: Recipe = serde_json::from_value(v.clone()).map_err(|e| e.to_string())?;
+        r.validate()?;
+        Ok(r)
+    }
+
+    /// Every recipe in a manifest's `login`.
+    pub fn all(manifest: &Value) -> Result<Vec<Recipe>, String> {
+        let mut out = Vec::new();
+        for (i, v) in manifest
+            .get("login")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            out.push(Recipe::from_value(v).map_err(|e| format!("login/{i}: {e}"))?);
+        }
+        Ok(out)
+    }
+
+    /// What the platform refuses in a recipe beyond its schema.
+    pub fn validate(&self) -> Result<(), String> {
+        if !ident(&self.id.replace('-', "_")) {
+            return Err(format!("{:?} is not a recipe id", self.id));
+        }
+        if self.form.is_some() == self.wasm.is_some() {
+            return Err("a recipe is a form or a wasm one, exactly one".into());
+        }
+        let named = |t: &str, what: &str| -> Result<(), String> {
+            for c in credentials_in(t)? {
+                if !self.credentials.contains(&c) {
+                    return Err(format!(
+                        "{what} uses credential {c}, which the recipe does not name"
+                    ));
+                }
+            }
+            Ok(())
+        };
+        let no_credential = |t: &str, what: &str| -> Result<(), String> {
+            if credentials_in(t)?.is_empty() {
+                Ok(())
+            } else {
+                Err(format!("{what} may not hold a credential"))
+            }
+        };
+        if let Some(form) = &self.form {
+            if form.steps.is_empty() || form.steps.len() > MAX_STEPS {
+                return Err(format!("a form has 1 to {MAX_STEPS} steps"));
+            }
+            for (i, s) in form.steps.iter().enumerate() {
+                let at = format!("step {i}");
+                if !crate::http::METHODS.contains(&s.method.as_str()) {
+                    return Err(format!("{at}: {} is not a method a recipe uses", s.method));
+                }
+                if !is_path(&s.path) {
+                    return Err(format!(
+                        "{at}: path is a path on the device, starting with /"
+                    ));
+                }
+                no_credential(&s.path, &format!("{at}: path"))?;
+                for v in s.headers.values() {
+                    named(v, &format!("{at}: a header"))?;
+                }
+                if let Some(b) = &s.body {
+                    named(b, &format!("{at}: body"))?;
+                }
+                for (name, c) in &s.capture {
+                    if !ident(name) {
+                        return Err(format!("{at}: {name:?} is not a capture's name"));
+                    }
+                    let ok = match c.from.as_str() {
+                        "body" => c.after.is_some() && c.before.is_some(),
+                        "json" => c.pointer.is_some(),
+                        "header" | "cookie" => c.name.is_some(),
+                        "location" => c.after.is_some() == c.before.is_some(),
+                        _ => false,
+                    };
+                    if !ok {
+                        return Err(format!(
+                            "{at}: capture {name}: body takes after and before, json a pointer, \
+                             header and cookie a name, location after and before or neither"
+                        ));
+                    }
+                }
+            }
+            for v in form.session.headers.values() {
+                no_credential(v, "a session header")?;
+                parse_template(v)?;
+            }
+        }
+        if let Some(p) = &self.check {
+            if !is_path(&p.path) {
+                return Err("check: path is a path on the device, starting with /".into());
+            }
+            no_credential(&p.path, "check: path")?;
+        }
+        Ok(())
+    }
+}
+
+// -- running one -----------------------------------------------------------------------
+
+#[derive(Default)]
+struct Jar(IndexMap<String, Cookie>);
+
+impl Jar {
+    fn absorb(&mut self, r: &LoginResponse) {
+        for (k, v) in &r.headers {
+            if !k.eq_ignore_ascii_case("set-cookie") {
+                continue;
+            }
+            let mut parts = v.split(';');
+            let Some((name, value)) = parts.next().and_then(|p| p.split_once('=')) else {
+                continue;
+            };
+            let (name, value) = (name.trim().to_string(), value.trim().to_string());
+            let mut path = None;
+            let mut gone = value.is_empty();
+            for a in parts {
+                let (ak, av) = a.split_once('=').unwrap_or((a, ""));
+                match ak.trim().to_ascii_lowercase().as_str() {
+                    "path" => path = Some(av.trim().to_string()),
+                    "max-age" => gone |= av.trim().starts_with('-') || av.trim() == "0",
+                    _ => {}
+                }
+            }
+            if gone {
+                self.0.shift_remove(&name);
+            } else {
+                self.0.insert(name.clone(), Cookie { name, value, path });
+            }
+        }
+    }
+
+    fn header(&self) -> Option<String> {
+        (!self.0.is_empty()).then(|| {
+            self.0
+                .values()
+                .map(|c| format!("{}={}", c.name, c.value))
+                .collect::<Vec<_>>()
+                .join("; ")
+        })
+    }
+}
+
+fn header<'a>(r: &'a LoginResponse, name: &str) -> Option<&'a str> {
+    r.headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+fn between(text: &str, after: &str, before: &str) -> Option<String> {
+    let start = text.find(after)? + after.len();
+    let len = text[start..].find(before)?;
+    Some(text[start..start + len].to_string())
+}
+
+fn capture(c: &Capture, r: &LoginResponse, jar: &Jar) -> Option<String> {
+    let body = || String::from_utf8_lossy(&r.body[..r.body.len().min(MAX_BODY)]).into_owned();
+    match c.from.as_str() {
+        "body" => between(&body(), c.after.as_deref()?, c.before.as_deref()?),
+        "json" => serde_json::from_slice::<Value>(&r.body)
+            .ok()?
+            .pointer(c.pointer.as_deref()?)
+            .map(str_of),
+        "header" => header(r, c.name.as_deref()?).map(String::from),
+        "cookie" => jar.0.get(c.name.as_deref()?).map(|c| c.value.clone()),
+        "location" => {
+            let l = header(r, "location")?;
+            match (&c.after, &c.before) {
+                (Some(a), Some(b)) => between(l, a, b),
+                _ => Some(l.to_string()),
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Every credential value of four characters or more, longest first.
+fn secrets(creds: &Credentials) -> Vec<String> {
+    let mut s: Vec<String> = creds
+        .values()
+        .map(str_of)
+        .filter(|v| v.chars().count() >= 4)
+        .collect();
+    s.sort_by(|a, b| b.len().cmp(&a.len()));
+    s
+}
+
+fn scrub(text: &str, creds: &Credentials) -> String {
+    let mut t = text.to_string();
+    for s in secrets(creds) {
+        t = t.replace(&s, "[credential]");
+    }
+    t
+}
+
+fn refuse_credentials(s: &Session, creds: &Credentials) -> Result<(), String> {
+    let all = secrets(creds);
+    let holds = |v: &str| all.iter().any(|x| v.contains(x.as_str()));
+    if s.cookies.iter().any(|c| holds(&c.value)) || s.headers.iter().any(|(_, v)| holds(v)) {
+        return Err("the session holds a credential; refused".into());
+    }
+    Ok(())
+}
+
+fn status_ok(want: &[u16], got: u16) -> bool {
+    if want.is_empty() {
+        (200..400).contains(&got)
+    } else {
+        want.contains(&got)
+    }
+}
+
+/// Signs in with `recipe` on the origin `t` sends to; `origin` is what a
+/// module is told (`https://10.0.0.5`), `module` the package's for a `wasm`
+/// recipe. `creds` may hold more than the recipe names: it is given only those.
+pub async fn run<T: Transport>(
+    recipe: &Recipe,
+    module: Option<&Module>,
+    creds: &Credentials,
+    origin: &str,
+    t: &T,
+) -> Result<Session, LoginError> {
+    let creds: Credentials = creds
+        .iter()
+        .filter(|(k, _)| recipe.credentials.contains(k))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let out = async {
+        recipe.validate()?;
+        let session = match (&recipe.form, &recipe.wasm) {
+            (Some(form), _) => run_form(form, &creds, t).await?,
+            (None, Some(_)) => {
+                let m = module.ok_or("a wasm recipe needs the package's module")?;
+                run_wasm(&recipe.id, m, &creds, origin, t).await?
+            }
+            _ => unreachable!("validated"),
+        };
+        refuse_credentials(&session, &creds)?;
+        if let Some(p) = &recipe.check {
+            let mut headers = Vec::new();
+            session.apply(&mut headers);
+            let r = t
+                .send(LoginRequest {
+                    method: p.method.clone(),
+                    path: p.path.clone(),
+                    headers,
+                    body: None,
+                })
+                .await?;
+            if !status_ok(&p.status, r.status) {
+                return Err(format!(
+                    "check: status {}: the session does not work",
+                    r.status
+                ));
+            }
+        }
+        Ok::<Session, String>(session)
+    }
+    .await;
+    out.map_err(|e| LoginError(scrub(&e, &creds)))
+}
+
+async fn run_form<T: Transport>(
+    form: &Form,
+    creds: &Credentials,
+    t: &T,
+) -> Result<Session, String> {
+    let mut vars: IndexMap<String, String> = IndexMap::new();
+    let mut jar = Jar::default();
+    for (i, s) in form.steps.iter().enumerate() {
+        let at = format!("step {i}");
+        let v = Values { creds, vars: &vars };
+        let path = render(&s.path, &v).map_err(|e| format!("{at}: {e}"))?;
+        let mut headers = Vec::new();
+        for (k, h) in &s.headers {
+            headers.push((k.clone(), render(h, &v).map_err(|e| format!("{at}: {e}"))?));
+        }
+        if let Some(c) = jar.header() {
+            if !headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+            {
+                headers.push(("cookie".into(), c));
+            }
+        }
+        let body = match &s.body {
+            Some(b) => Some(
+                render(b, &v)
+                    .map_err(|e| format!("{at}: {e}"))?
+                    .into_bytes(),
+            ),
+            None => None,
+        };
+        let r = t
+            .send(LoginRequest {
+                method: s.method.clone(),
+                path,
+                headers,
+                body,
+            })
+            .await
+            .map_err(|e| format!("{at}: {e}"))?;
+        jar.absorb(&r);
+        let e = s.expect.clone().unwrap_or_default();
+        if !status_ok(&e.status, r.status) {
+            return Err(format!("{at}: status {}", r.status));
+        }
+        if let Some(c) = &e.cookie {
+            if !jar.0.contains_key(c) {
+                return Err(format!("{at}: no cookie {c}"));
+            }
+        }
+        let text = String::from_utf8_lossy(&r.body[..r.body.len().min(MAX_BODY)]).into_owned();
+        if e.body.as_ref().is_some_and(|b| !text.contains(b.as_str())) {
+            return Err(format!("{at}: the page is not the one a sign-in leads to"));
+        }
+        if e.not_body
+            .as_ref()
+            .is_some_and(|b| text.contains(b.as_str()))
+        {
+            return Err(format!("{at}: the device refused the sign-in"));
+        }
+        for (name, c) in &s.capture {
+            let got = capture(c, &r, &jar)
+                .ok_or_else(|| format!("{at}: nothing to capture as {name}"))?;
+            vars.insert(name.clone(), got);
+        }
+    }
+    let v = Values { creds, vars: &vars };
+    let mut headers = Vec::new();
+    for (k, h) in &form.session.headers {
+        headers.push((k.clone(), render(h, &v)?));
+    }
+    Ok(Session {
+        cookies: if form.session.cookies {
+            jar.0.into_values().collect()
+        } else {
+            vec![]
+        },
+        headers,
+    })
+}
+
+/// What a module answers to a `login` event.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LoginAnswer {
+    Requests(Vec<LoginRequest>),
+    /// The session, `cookies: true` meaning every cookie the steps were given.
+    Session {
+        jar: bool,
+        cookies: Vec<Cookie>,
+        headers: Vec<(String, String)>,
+    },
+    Error(String),
+}
+
+fn string_map(v: Option<&Value>, what: &str) -> Result<Vec<(String, String)>, String> {
+    match v {
+        None => Ok(vec![]),
+        Some(Value::Object(m)) => m
+            .iter()
+            .map(|(k, v)| match v {
+                Value::String(s) => Ok((k.clone(), s.clone())),
+                _ => Err(format!("{what} are text")),
+            })
+            .collect(),
+        Some(_) => Err(format!("{what} are an object")),
+    }
+}
+
+/// Reads an answer's `login` member, or says what is wrong with it.
+pub fn read_answer(answer: &Map<String, Value>) -> Result<LoginAnswer, String> {
+    let Some(Value::Object(l)) = answer.get("login") else {
+        return Err("a login answer is {\"login\": {...}}".into());
+    };
+    let n = ["requests", "session", "error"]
+        .iter()
+        .filter(|k| l.contains_key(**k))
+        .count();
+    if n != 1 {
+        return Err("login has exactly one of requests, session and error".into());
+    }
+    if let Some(e) = l.get("error") {
+        return Ok(LoginAnswer::Error(str_of(e)));
+    }
+    if let Some(r) = l.get("requests") {
+        let Some(a) = r
+            .as_array()
+            .filter(|a| !a.is_empty() && a.len() <= MAX_REQUESTS)
+        else {
+            return Err(format!("login.requests is 1 to {MAX_REQUESTS} requests"));
+        };
+        let mut out = Vec::new();
+        for r in a {
+            let method = r
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or("GET")
+                .to_string();
+            if !crate::http::METHODS.contains(&method.as_str()) {
+                return Err(format!("{method} is not a request a login makes"));
+            }
+            let Some(path) = r.get("path").and_then(Value::as_str).filter(|p| is_path(p)) else {
+                return Err("a login request is a path on the device, starting with /".into());
+            };
+            let body = match r.get("body") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(s.clone().into_bytes()),
+                Some(_) => return Err("a login request's body is text".into()),
+            };
+            out.push(LoginRequest {
+                method,
+                path: path.into(),
+                headers: string_map(r.get("headers"), "a login request's headers")?,
+                body,
+            });
+        }
+        return Ok(LoginAnswer::Requests(out));
+    }
+    let s = &l["session"];
+    let (jar, cookies) = match s.get("cookies") {
+        None => (false, vec![]),
+        Some(Value::Bool(b)) => (*b, vec![]),
+        Some(Value::Array(a)) => (
+            false,
+            a.iter()
+                .map(|c| serde_json::from_value::<Cookie>(c.clone()))
+                .collect::<Result<_, _>>()
+                .map_err(|_| "session.cookies is true or [{name, value, path?}]".to_string())?,
+        ),
+        Some(_) => return Err("session.cookies is true or [{name, value, path?}]".into()),
+    };
+    Ok(LoginAnswer::Session {
+        jar,
+        cookies,
+        headers: string_map(s.get("headers"), "session.headers")?,
+    })
+}
+
+struct Sealed {
+    limits: StoreLimits,
+}
+
+/// One login's own instance of the module: every import it has linked inert
+/// but `now`.
+struct SealedInstance {
+    store: Store<Sealed>,
+    instance: wasmtime::Instance,
+    fuel: u64,
+}
+
+impl SealedInstance {
+    fn new(m: &Module) -> wasmtime::Result<Self> {
+        let engine = m.host().engine();
+        let mut l: Linker<Sealed> = Linker::new(engine);
+        let clock = system_clock();
+        for f in m.imported() {
+            match f.as_str() {
+                "log" => {
+                    l.func_wrap("pz", "log", |_: i32, _: i32, _: i32| {})?;
+                }
+                "now" => {
+                    let c = clock.clone();
+                    l.func_wrap("pz", "now", move || -> f64 { c() })?;
+                }
+                "state_get" => {
+                    l.func_wrap("pz", "state_get", |_: i32, _: i32, _: i32, _: i32| -> i32 {
+                        -1
+                    })?;
+                }
+                "state_set" => {
+                    l.func_wrap(
+                        "pz",
+                        "state_set",
+                        |_: i32, _: i32, _: i32, _: i32, _: i32| -> i32 { -1 },
+                    )?;
+                }
+                "http" => {
+                    l.func_wrap("pz", "http", |_: i32, _: i32| -> i32 { -1 })?;
+                }
+                "http_take" => {
+                    l.func_wrap("pz", "http_take", |_: Caller<'_, Sealed>, _: i32| {})?;
+                }
+                _ => {}
+            }
+        }
+        let mut store = Store::new(
+            engine,
+            Sealed {
+                limits: StoreLimitsBuilder::new()
+                    .memory_size(m.memory_limit())
+                    .build(),
+            },
+        );
+        store.limiter(|s| &mut s.limits);
+        store.set_fuel(m.fuel())?;
+        let instance = l.instantiate(&mut store, m.compiled())?;
+        let abi = instance
+            .get_typed_func::<(), i32>(&mut store, "pz_abi")?
+            .call(&mut store, ())?;
+        if !crate::ABI_VERSIONS.contains(&abi) {
+            return Err(format_err!("pz_abi is not one of (1, 2)"));
+        }
+        Ok(SealedInstance {
+            store,
+            instance,
+            fuel: m.fuel(),
+        })
+    }
+
+    fn call(&mut self, event: &Value) -> wasmtime::Result<Map<String, Value>> {
+        let data = pyjson::dumps(event, false).into_bytes();
+        let store = &mut self.store;
+        store.set_fuel(self.fuel)?;
+        let memory = self
+            .instance
+            .get_memory(&mut *store, "memory")
+            .ok_or_else(|| format_err!("memory is not a memory"))?;
+        let alloc = self
+            .instance
+            .get_typed_func::<i32, i32>(&mut *store, "pz_alloc")?;
+        let handle = self
+            .instance
+            .get_typed_func::<(i32, i32), i64>(&mut *store, "pz_handle")?;
+        let ptr = alloc.call(&mut *store, data.len() as i32)?;
+        if ptr < 0 {
+            return Err(format_err!("pz_alloc gave {ptr}"));
+        }
+        memory
+            .write(&mut *store, ptr as usize, &data)
+            .map_err(|e| format_err!("{e}"))?;
+        let packed = handle.call(&mut *store, (ptr, data.len() as i32))? as u64;
+        let (start, len) = ((packed >> 32) as usize, (packed & 0xffff_ffff) as usize);
+        if len > crate::MAX_ANSWER || start + len > memory.data_size(&*store) {
+            return Err(format_err!("the answer is outside its memory"));
+        }
+        match serde_json::from_slice(&memory.data(&*store)[start..start + len]) {
+            Ok(Value::Object(m)) => Ok(m),
+            _ => Err(format_err!("the answer is not an object")),
+        }
+    }
+}
+
+fn response_value(r: &LoginResponse) -> Value {
+    let mut headers = Map::new();
+    for (k, v) in &r.headers {
+        let k = k.to_ascii_lowercase();
+        match headers.get_mut(&k) {
+            Some(Value::String(prev)) => {
+                prev.push_str(", ");
+                prev.push_str(v);
+            }
+            _ => {
+                headers.insert(k, Value::String(v.clone()));
+            }
+        }
+    }
+    json!({"status": r.status, "headers": headers,
+           "body": String::from_utf8_lossy(&r.body[..r.body.len().min(MAX_BODY)])})
+}
+
+async fn run_wasm<T: Transport>(
+    id: &str,
+    m: &Module,
+    creds: &Credentials,
+    origin: &str,
+    t: &T,
+) -> Result<Session, String> {
+    let mut sealed = SealedInstance::new(m).map_err(|e| format!("the module: {e:#}"))?;
+    let mut jar = Jar::default();
+    let mut responses: Vec<Value> = Vec::new();
+    for step in 0..MAX_STEPS {
+        let event = json!({"event": "login", "recipe": id, "origin": origin,
+                           "credentials": creds, "step": step, "responses": responses});
+        let answer = sealed.call(&event).map_err(|e| {
+            format!(
+                "step {step}: the module failed: {}",
+                format!("{e:#}").lines().next().unwrap_or("")
+            )
+        })?;
+        match read_answer(&answer).map_err(|e| format!("step {step}: {e}"))? {
+            LoginAnswer::Error(e) => return Err(format!("step {step}: {e}")),
+            LoginAnswer::Session {
+                jar: all,
+                mut cookies,
+                headers,
+            } => {
+                if all {
+                    cookies = jar.0.into_values().collect();
+                }
+                return Ok(Session { cookies, headers });
+            }
+            LoginAnswer::Requests(reqs) => {
+                responses.clear();
+                for mut r in reqs {
+                    if let Some(c) = jar.header() {
+                        if !r
+                            .headers
+                            .iter()
+                            .any(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+                        {
+                            r.headers.push(("cookie".into(), c));
+                        }
+                    }
+                    let resp = t.send(r).await.map_err(|e| format!("step {step}: {e}"))?;
+                    jar.absorb(&resp);
+                    responses.push(response_value(&resp));
+                }
+            }
+        }
+    }
+    Err(format!("no session after {MAX_STEPS} steps"))
+}
+
+/// Whether a proxied answer from the device means its session is gone and
+/// the recipe should run again. Without `expired`, a 401.
+pub fn expired(recipe: &Recipe, status: u16, headers: &[(String, String)], body: &[u8]) -> bool {
+    let Some(e) = &recipe.expired else {
+        return status == 401;
+    };
+    if e.status.contains(&status) {
+        return true;
+    }
+    if let Some(l) = &e.location {
+        if (300..400).contains(&status)
+            && headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("location") && v.contains(l.as_str()))
+        {
+            return true;
+        }
+    }
+    if let Some(b) = &e.body {
+        return String::from_utf8_lossy(&body[..body.len().min(MAX_BODY)]).contains(b.as_str());
+    }
+    false
+}

@@ -1,0 +1,331 @@
+//! Login recipes against a made-up device: a form with a CSRF token, and a
+//! module's challenge-response in its sealed instance.
+
+use pulzr_package_host::login::{
+    self, Cookie, LoginRequest, LoginResponse, Recipe, Session, Transport,
+};
+use pulzr_package_host::{Host, MAX_FUEL};
+use serde_json::{Map, Value, json};
+use std::future::Future;
+use std::sync::Mutex;
+
+/// Runs a future that never waits (every transport here answers at once).
+fn block_on<F: Future>(f: F) -> F::Output {
+    let mut f = std::pin::pin!(f);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    loop {
+        if let std::task::Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+            return v;
+        }
+    }
+}
+
+fn header<'a>(r: &'a LoginRequest, name: &str) -> &'a str {
+    r.headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map_or("", |(_, v)| v.as_str())
+}
+
+fn answer(status: u16, headers: &[(&str, &str)], body: &str) -> LoginResponse {
+    LoginResponse {
+        status,
+        headers: headers
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+        body: body.as_bytes().to_vec(),
+    }
+}
+
+/// A device whose sign-in page hands out a CSRF token and a cookie, and
+/// whose form takes them back with the password.
+#[derive(Default)]
+struct Device {
+    seen: Mutex<Vec<LoginRequest>>,
+}
+
+impl Transport for Device {
+    async fn send(&self, r: LoginRequest) -> Result<LoginResponse, String> {
+        self.seen.lock().unwrap().push(r.clone());
+        let body = String::from_utf8(r.body.clone().unwrap_or_default()).unwrap();
+        Ok(match (r.method.as_str(), r.path.as_str()) {
+            ("GET", "/login") => answer(
+                200,
+                &[("Set-Cookie", "pre=1; Path=/")],
+                r#"<form><input name="csrf" value="tok123"></form>"#,
+            ),
+            ("POST", "/login")
+                if body == "user=admin&pass=s3cret%21&csrf=tok123"
+                    && header(&r, "cookie") == "pre=1" =>
+            {
+                answer(
+                    302,
+                    &[("Set-Cookie", "SID=abc; HttpOnly"), ("Location", "/home")],
+                    "",
+                )
+            }
+            ("POST", "/login") => answer(200, &[], "Invalid password"),
+            ("GET", "/api/status") if header(&r, "cookie").contains("SID=abc") => {
+                answer(200, &[], "{}")
+            }
+            _ => answer(401, &[], ""),
+        })
+    }
+}
+
+fn creds(password: &str) -> Map<String, Value> {
+    json!({"username": "admin", "password": password, "unrelated": "do-not-send"})
+        .as_object()
+        .unwrap()
+        .clone()
+}
+
+fn form_recipe() -> Recipe {
+    Recipe::from_value(&json!({
+        "id": "web", "credentials": ["username", "password"],
+        "form": {
+            "steps": [
+                {"path": "/login",
+                 "capture": {"csrf": {"from": "body", "after": "name=\"csrf\" value=\"", "before": "\""}}},
+                {"method": "POST", "path": "/login",
+                 "headers": {"content-type": "application/x-www-form-urlencoded"},
+                 "body": "user={{urlenc:credential.username}}&pass={{urlenc:credential.password}}&csrf={{var.csrf}}",
+                 "expect": {"status": [302], "cookie": "SID", "not_body": "Invalid password"}}
+            ],
+            "session": {"headers": {"x-csrf-token": "{{var.csrf}}"}}
+        },
+        "check": {"path": "/api/status"},
+        "expired": {"status": [401, 403], "location": "/login"}
+    }))
+    .unwrap()
+}
+
+#[test]
+fn a_form_signs_in_and_its_session_replays() {
+    let device = Device::default();
+    let recipe = form_recipe();
+    let session = block_on(login::run(
+        &recipe,
+        None,
+        &creds("s3cret!"),
+        "https://10.0.0.5",
+        &device,
+    ))
+    .unwrap();
+    assert_eq!(
+        session,
+        Session {
+            cookies: vec![
+                Cookie {
+                    name: "pre".into(),
+                    value: "1".into(),
+                    path: Some("/".into())
+                },
+                Cookie {
+                    name: "SID".into(),
+                    value: "abc".into(),
+                    path: None
+                },
+            ],
+            headers: vec![("x-csrf-token".into(), "tok123".into())],
+        }
+    );
+    let seen = device.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 3, "two steps and the check");
+    assert!(
+        seen.iter()
+            .all(|r| !format!("{r:?}").contains("do-not-send")),
+        "only what it names"
+    );
+    let mut headers = vec![("accept".to_string(), "*/*".to_string())];
+    session.apply(&mut headers);
+    assert_eq!(headers[1], ("cookie".into(), "pre=1; SID=abc".into()));
+    assert!(login::expired(
+        &recipe,
+        302,
+        &[("Location".into(), "/login?next=/".into())],
+        b""
+    ));
+    assert!(login::expired(&recipe, 403, &[], b""));
+    assert!(!login::expired(&recipe, 200, &[], b""));
+}
+
+#[test]
+fn a_wrong_password_fails_without_saying_it() {
+    let err = block_on(login::run(
+        &form_recipe(),
+        None,
+        &creds("wrong-one"),
+        "https://10.0.0.5",
+        &Device::default(),
+    ))
+    .unwrap_err();
+    assert_eq!(err.0, "step 1: status 200");
+}
+
+#[test]
+fn what_a_recipe_may_not_do() {
+    let refused = |r: Value| Recipe::from_value(&r).unwrap_err();
+    let step = |s: Value| json!({"id": "web", "credentials": ["password"], "form": {"steps": [s]}});
+    assert!(
+        refused(step(json!({"path": "/x?p={{credential.password}}"})))
+            .contains("may not hold a credential")
+    );
+    assert!(refused(step(json!({"path": "https://elsewhere/"}))).contains("a path on the device"));
+    assert!(refused(step(json!({"path": "//elsewhere/"}))).contains("a path on the device"));
+    assert!(
+        refused(step(
+            json!({"path": "/", "body": "{{credential.username}}"})
+        ))
+        .contains("does not name")
+    );
+    assert!(
+        refused(step(json!({"path": "/", "body": "{{shell:rm}}"}))).contains("not a placeholder")
+    );
+    assert!(
+        refused(json!({"id": "web", "credentials": ["password"],
+                       "form": {"steps": [{"path": "/"}], "session": {"headers": {"x": "{{credential.password}}"}}}}))
+        .contains("may not hold a credential")
+    );
+    assert!(
+        refused(json!({"id": "web", "wasm": {}, "form": {"steps": [{"path": "/"}]}}))
+            .contains("exactly one")
+    );
+    assert!(refused(json!({"id": "web", "wasm": {}, "steal": true})).contains("unknown field"));
+}
+
+/// Records what it was asked and answers a challenge.
+#[derive(Default)]
+struct Challenger {
+    seen: Mutex<Vec<LoginRequest>>,
+}
+
+impl Transport for Challenger {
+    async fn send(&self, r: LoginRequest) -> Result<LoginResponse, String> {
+        self.seen.lock().unwrap().push(r.clone());
+        Ok(answer(
+            200,
+            &[("Set-Cookie", "nonce=n1")],
+            r#"{"nonce": "n1"}"#,
+        ))
+    }
+}
+
+/// A module answering `first`, then `second` on every later call. It imports
+/// `pz.http` and `pz.state`, and traps unless both are inert.
+fn two_answers(first: &str, second: &str) -> Vec<u8> {
+    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+    wat::parse_str(format!(
+        r#"(module
+      (import "pz" "http" (func $http (param i32 i32) (result i32)))
+      (import "pz" "http_take" (func $take (param i32)))
+      (import "pz" "state_set" (func $set (param i32 i32 i32 i32 i32) (result i32)))
+      (import "pz" "state_get" (func $get (param i32 i32 i32 i32) (result i32)))
+      (memory (export "memory") 1)
+      (data (i32.const 1024) "{a}")
+      (data (i32.const 8192) "{b}")
+      (global $n (mut i32) (i32.const 0))
+      (func (export "pz_alloc") (param i32) (result i32) i32.const 32768)
+      (func (export "pz_abi") (result i32) i32.const 2)
+      (func (export "pz_handle") (param i32 i32) (result i64)
+        (if (i32.ne (call $http (i32.const 1024) (i32.const 2)) (i32.const -1)) (then unreachable))
+        (if (i32.ne (call $set (i32.const 1024) (i32.const 1) (i32.const 1024) (i32.const 1) (i32.const 0))
+                    (i32.const -1)) (then unreachable))
+        (if (result i64) (i32.eqz (global.get $n))
+          (then (global.set $n (i32.const 1))
+                i64.const 1024 i64.const 32 i64.shl i64.const {al} i64.or)
+          (else i64.const 8192 i64.const 32 i64.shl i64.const {bl} i64.or))))"#,
+        a = esc(first),
+        al = first.len(),
+        b = esc(second),
+        bl = second.len(),
+    ))
+    .unwrap()
+}
+
+fn wasm_recipe() -> Recipe {
+    Recipe::from_value(&json!({"id": "challenge", "credentials": ["password"], "wasm": {}}))
+        .unwrap()
+}
+
+fn module(wasm: &[u8]) -> pulzr_package_host::Module {
+    let spec = json!({"imports": ["http", "state"], "http": {"hosts": ["api.example.com"]}});
+    Host::new(MAX_FUEL)
+        .unwrap()
+        .load(wasm, &spec, "acme")
+        .unwrap()
+}
+
+#[test]
+fn a_module_answers_a_challenge_sealed() {
+    let m = module(&two_answers(
+        r#"{"login": {"requests": [{"path": "/challenge"}]}}"#,
+        r#"{"login": {"session": {"cookies": true, "headers": {"x-token": "derived"}}}}"#,
+    ));
+    let device = Challenger::default();
+    let session = block_on(login::run(
+        &wasm_recipe(),
+        Some(&m),
+        &creds("s3cret!"),
+        "https://10.0.0.5",
+        &device,
+    ))
+    .unwrap();
+    assert_eq!(
+        session.cookies,
+        vec![Cookie {
+            name: "nonce".into(),
+            value: "n1".into(),
+            path: None
+        }]
+    );
+    assert_eq!(
+        session.headers,
+        vec![("x-token".to_string(), "derived".to_string())]
+    );
+    assert_eq!(device.seen.lock().unwrap()[0].path, "/challenge");
+}
+
+#[test]
+fn a_session_holding_a_credential_is_refused() {
+    let m = module(&two_answers(
+        r#"{"login": {"session": {"headers": {"x-token": "s3cret!"}}}}"#,
+        "{}",
+    ));
+    let err = block_on(login::run(
+        &wasm_recipe(),
+        Some(&m),
+        &creds("s3cret!"),
+        "https://d",
+        &Challenger::default(),
+    ))
+    .unwrap_err();
+    assert_eq!(err.0, "the session holds a credential; refused");
+    let leak = module(&two_answers(
+        r#"{"login": {"error": "bad password s3cret!"}}"#,
+        "{}",
+    ));
+    let err = block_on(login::run(
+        &wasm_recipe(),
+        Some(&leak),
+        &creds("s3cret!"),
+        "https://d",
+        &Challenger::default(),
+    ))
+    .unwrap_err();
+    assert_eq!(err.0, "step 0: bad password [credential]");
+    let elsewhere = module(&two_answers(
+        r#"{"login": {"requests": [{"path": "https://evil/"}]}}"#,
+        "{}",
+    ));
+    let err = block_on(login::run(
+        &wasm_recipe(),
+        Some(&elsewhere),
+        &creds("s3cret!"),
+        "https://d",
+        &Challenger::default(),
+    ))
+    .unwrap_err();
+    assert!(err.0.contains("a path on the device"), "{err}");
+}

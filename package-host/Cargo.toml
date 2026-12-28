@@ -1,0 +1,30 @@
+[package]
+name = "pulzr-package-host"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Runs pulzr-package-sdk extension modules on wasmtime: the ABI, limits, metering and pz host functions of pulzr_host, and login recipes for device web UIs"
+repository = "https://github.com/pulzar-net/pulzr-codec"
+publish = false
+
+[features]
+default = ["reqwest"]
+# The default `pz.http` client. Without it, an embedder brings its own
+# (HostBuilder::http).
+reqwest = ["dep:reqwest"]
+
+[dependencies]
+wasmtime = { version = "51.0.0", default-features = false, features = ["cranelift", "runtime", "std", "parallel-compilation", "anyhow"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+indexmap = { version = "2", features = ["serde"] }
+sha2 = "0.11"
+md-5 = "0.11"
+sha1 = "0.11"
+base64 = "0.23"
+hex = "0.4"
+log = "0.4"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "blocking"], optional = true }
+
+[dev-dependencies]
+wat = "1"
