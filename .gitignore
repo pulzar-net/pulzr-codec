@@ -4,3 +4,4 @@ examples/native-sample/target/
 engine.wasm
 parity/results/ip-calls.jsonl*
 parity/results/run.log
+__pycache__/
