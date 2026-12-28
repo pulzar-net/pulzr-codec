@@ -520,6 +520,51 @@ fn names_credential(e: &Expr, out: &mut Vec<String>) {
     }
 }
 
+fn names_var(e: &Expr, out: &mut Vec<String>) {
+    match e {
+        Expr::Terms(ts) => out.extend(ts.iter().filter_map(|t| match t {
+            Term::Var(n) => Some(n.clone()),
+            _ => None,
+        })),
+        Expr::Basic(..) => {}
+        Expr::Apply(_, e) => names_var(e, out),
+    }
+}
+
+/// The captured values a template uses.
+fn vars_in(t: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for p in parse_template(t)? {
+        if let Piece::Expr(e) = p {
+            names_var(&e, &mut out);
+        }
+    }
+    Ok(out)
+}
+
+/// That every `{{var.x}}` in `step`'s templates is in `known`, so a rotation
+/// or a logout never fails halfway on one.
+fn uses_known_vars(
+    at: &str,
+    path: &str,
+    headers: &IndexMap<String, String>,
+    body: Option<&String>,
+    known: &BTreeSet<String>,
+    whence: &str,
+) -> Result<(), String> {
+    let mut parts = vec![("path", path)];
+    parts.extend(headers.values().map(|h| ("a header", h.as_str())));
+    parts.extend(body.map(|b| ("body", b.as_str())));
+    for (what, t) in parts {
+        for v in vars_in(t)? {
+            if !known.contains(&v) {
+                return Err(format!("{at}: {what} uses var {v}, which {whence}"));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The credentials a template names.
 fn credentials_in(t: &str) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
@@ -651,6 +696,14 @@ impl Recipe {
 
     /// Every recipe in a manifest's `login`.
     pub fn all(manifest: &Value) -> Result<Vec<Recipe>, String> {
+        if manifest
+            .pointer(&format!("/credentials/properties/{NEW_PASSWORD}"))
+            .is_some()
+        {
+            return Err(format!(
+                "credentials declares {NEW_PASSWORD}, which is the platform's to make"
+            ));
+        }
         let mut out = Vec::new();
         for (i, v) in manifest
             .get("login")
@@ -666,7 +719,14 @@ impl Recipe {
         Ok(out)
     }
 
-    /// What the platform refuses in a recipe beyond its schema.
+    /// What a form's steps capture.
+    fn form_captures(&self) -> BTreeSet<String> {
+        self.form
+            .iter()
+            .flat_map(|f| f.steps.iter().flat_map(|s| s.capture.keys().cloned()))
+            .collect()
+    }
+
     /// A form's or a rotation's steps; `extra` is a credential the platform
     /// gives them besides those the recipe names.
     fn check_steps(&self, steps: &[Step], prefix: &str, extra: Option<&str>) -> Result<(), String> {
@@ -726,6 +786,7 @@ impl Recipe {
         Ok(())
     }
 
+    /// What the platform refuses in a recipe beyond its schema.
     pub fn validate(&self) -> Result<(), String> {
         if !ident(&self.id.replace('-', "_")) {
             return Err(format!("{:?} is not a recipe id", self.id));
@@ -810,6 +871,18 @@ impl Recipe {
                 return Err(format!("rotate has 1 to {MAX_STEPS} steps"));
             }
             self.check_steps(&r.steps, "rotate: ", Some(NEW_PASSWORD))?;
+            let mut known = self.form_captures();
+            for (i, st) in r.steps.iter().enumerate() {
+                uses_known_vars(
+                    &format!("rotate: step {i}"),
+                    &st.path,
+                    &st.headers,
+                    st.body.as_ref(),
+                    &known,
+                    "no step before it captures",
+                )?;
+                known.extend(st.capture.keys().cloned());
+            }
             if !(12..=64).contains(&r.password.length) {
                 return Err("rotate: password.length is 12 to 64".into());
             }
@@ -834,6 +907,14 @@ impl Recipe {
             if let Some(b) = &l.body {
                 no_credential(b, "logout: body")?;
             }
+            uses_known_vars(
+                "logout",
+                &l.path,
+                &l.headers,
+                l.body.as_ref(),
+                &self.form_captures(),
+                "no form step captures",
+            )?;
         }
         Ok(())
     }
@@ -1108,6 +1189,7 @@ pub async fn run<T: Transport>(
 async fn run_steps<T: Transport>(
     steps: &[Step],
     prefix: &str,
+    act: &str,
     creds: &Credentials,
     secrets: &Secrets,
     vars: &mut IndexMap<String, String>,
@@ -1176,13 +1258,13 @@ async fn run_steps<T: Transport>(
         }
         let text = String::from_utf8_lossy(&r.body[..r.body.len().min(MAX_BODY)]).into_owned();
         if e.body.as_ref().is_some_and(|b| !text.contains(b.as_str())) {
-            return Err(format!("{at}: the page is not the one a sign-in leads to"));
+            return Err(format!("{at}: the page is not the one a {act} leads to"));
         }
         if e.not_body
             .as_ref()
             .is_some_and(|b| text.contains(b.as_str()))
         {
-            return Err(format!("{at}: the device refused the sign-in"));
+            return Err(format!("{at}: the device refused the {act}"));
         }
         for (name, c) in &s.capture {
             let got =
@@ -1201,7 +1283,18 @@ async fn run_form<T: Transport>(
 ) -> Result<Session, String> {
     let mut vars: IndexMap<String, String> = IndexMap::new();
     let mut jar = Jar::default();
-    run_steps(&form.steps, "", creds, secrets, &mut vars, &mut jar, &[], t).await?;
+    run_steps(
+        &form.steps,
+        "",
+        "sign-in",
+        creds,
+        secrets,
+        &mut vars,
+        &mut jar,
+        &[],
+        t,
+    )
+    .await?;
     let v = Values {
         creds,
         vars: &vars,
@@ -1229,6 +1322,10 @@ async fn run_form<T: Transport>(
 /// `new_password` as `{{credential.new_password}}`: always secret, never
 /// declared. The caller then signs in afresh with the new password in place
 /// of the old (and the recipe's check) to prove it took.
+///
+/// The device may have taken the new password before any error here (a later
+/// step's failure, a capture dropped for holding a secret): roll back on any
+/// error from this, not only on a failed check.
 pub async fn rotate<T: Transport>(
     recipe: &Recipe,
     creds: &Credentials,
@@ -1242,7 +1339,10 @@ pub async fn rotate<T: Transport>(
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     creds.insert(NEW_PASSWORD.into(), Value::String(new_password.into()));
-    let secrets = Secrets::new(recipe, &creds);
+    let mut secrets = Secrets::new(recipe, &creds);
+    // Secret whatever the manifest says.
+    secrets.names.insert(NEW_PASSWORD.into());
+    secrets.add(new_password.into());
     let out = async {
         recipe.validate()?;
         let r = recipe.rotate.as_ref().ok_or("the recipe has no rotate")?;
@@ -1254,6 +1354,7 @@ pub async fn rotate<T: Transport>(
         run_steps(
             &r.steps,
             "rotate: ",
+            "password change",
             &creds,
             &secrets,
             &mut vars,

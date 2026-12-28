@@ -661,13 +661,14 @@ fn rotate_recipe() -> Value {
         "form": {
             "steps": [{"method": "POST", "path": "/login", "body": "p={{urlenc:credential.password}}",
                        "capture": {"csrf": {"from": "body", "after": "csrf=", "before": ";"}}}],
-            "session": {"cookies": true}
+            "session": {"cookies": true, "headers": {"x-csrf": "{{var.csrf}}"}}
         },
         "check": {"path": "/status"},
         "rotate": {
             "steps": [{"method": "POST", "path": "/password",
                        "body": "old={{urlenc:credential.password}}&new={{urlenc:credential.new_password}}&csrf={{var.csrf}}",
-                       "expect": {"status": [200], "not_body": "rejected"}}],
+                       "expect": {"status": [200], "not_body": "rejected"}},
+                      {"method": "POST", "path": "/confirm", "headers": {"x-csrf": "own"}}],
             "password": {"length": 16}
         }
     })
@@ -683,7 +684,9 @@ fn a_rotation_runs_in_the_session_with_the_new_password() {
         ) {
             ("/login", _) => answer(200, &[("Set-Cookie", "SID=abc")], "csrf=c1;"),
             ("/status", Some((_, c))) if c == "SID=abc" => answer(200, &[], "{}"),
-            ("/password", Some((_, c))) if c == "SID=abc" => {
+            // The session's header, unless a step sets its own.
+            ("/confirm", _) if header(r, "x-csrf") == "own" => answer(200, &[], ""),
+            ("/password", Some((_, c))) if c == "SID=abc" && header(r, "x-csrf") == "c1" => {
                 let sent = String::from_utf8(r.body.clone().unwrap()).unwrap();
                 if sent == "old=s3cret%21&new=N3w-pass_word.1&csrf=c1" {
                     answer(200, &[], "done")
@@ -718,7 +721,10 @@ fn a_rotation_runs_in_the_session_with_the_new_password() {
         &device,
     ))
     .unwrap_err();
-    assert_eq!(err.0, "rotate: step 0: the device refused the sign-in");
+    assert_eq!(
+        err.0,
+        "rotate: step 0: the device refused the password change"
+    );
 }
 
 #[test]
@@ -751,6 +757,15 @@ fn a_rotation_is_checked() {
         "rotate needs a check: it proves the new password"
     );
     assert_eq!(
+        refused(|v| v["rotate"]["steps"][0]["body"] =
+            json!("n={{credential.new_password}}&t={{var.nope}}")),
+        "rotate: step 0: body uses var nope, which no step before it captures"
+    );
+    assert_eq!(
+        refused(|v| v["logout"] = json!({"path": "/logout?t={{var.nope}}"})),
+        "logout: path uses var nope, which no form step captures"
+    );
+    assert_eq!(
         refused(|v| v["rotate"]["steps"] = json!([])),
         "rotate has 1 to 16 steps"
     );
@@ -761,4 +776,42 @@ fn a_rotation_is_checked() {
         Recipe::from_value(&wasm).unwrap_err(),
         "rotate is for form recipes only"
     );
+}
+
+#[test]
+fn a_new_password_is_secret_whatever_the_manifest_says() {
+    // A manifest may not declare it...
+    let manifest = json!({
+        "credentials": {"type": "object", "properties": {
+            "username": {"type": "string"},
+            "password": {"type": "string", "writeOnly": true},
+            "new_password": {"type": "string"}}},
+        "login": [rotate_recipe()]
+    });
+    assert_eq!(
+        Recipe::all(&manifest).unwrap_err(),
+        "credentials declares new_password, which is the platform's to make"
+    );
+    // ...and even marked public, an echo of it never reaches a path.
+    let mut v = rotate_recipe();
+    v["rotate"]["steps"] = json!([
+        {"method": "POST", "path": "/password", "body": "n={{urlenc:credential.new_password}}",
+         "capture": {"echo": {"from": "body", "after": "echo=", "before": ";"}}},
+        {"path": "/x?e={{var.echo}}"}
+    ]);
+    let mut recipe = Recipe::from_value(&v).unwrap();
+    recipe.public = BTreeSet::from(["username".to_string(), "new_password".to_string()]);
+    let device = Answers(|r| match r.path.as_str() {
+        "/password" => answer(200, &[], "echo=N3w-pass_word.1;"),
+        _ => answer(200, &[], ""),
+    });
+    let err = block_on(login::rotate(
+        &recipe,
+        &creds("s3cret!"),
+        "N3w-pass_word.1",
+        &Session::default(),
+        &device,
+    ))
+    .unwrap_err();
+    assert_eq!(err.0, "rotate: step 1: a path may not hold a credential");
 }
