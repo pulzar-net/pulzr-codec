@@ -100,7 +100,13 @@ origin, transport)` gives a `Session` (cookies and headers) to keep
 server-side and replay with `Session::apply`, and `login::expired` says when a
 proxied answer means signing in again. The forwarder brings the HTTP to the
 device (`login::Transport`). A `wasm` recipe's module never holds a
-credential: its requests name them as placeholders, filled in here. A telnet
+credential: its requests name them as placeholders, filled in here. Read a
+manifest's recipes with `Recipe::all`, which learns from its `credentials`
+which are secret (`writeOnly`, `format: password`; every one when none is
+marked): those, and what `basic:`, `b64:` and `urlenc:` make of them, are kept
+out of a session, a module's view of the device and a rendered path. Poll
+`login::run` for a `wasm` recipe from `spawn_blocking`: the module runs on the
+polling thread. A telnet
 recipe is run on the forwarder's own session: `login::telnet_plan` gives the
 prompts to wait for and the user and password to send, and
 `login::ends_with_prompt` and `login::holds` match them as literal text. The recipe format is the SDK's

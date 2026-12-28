@@ -237,13 +237,22 @@ fn state_per_install_its_quota_and_ttl() {
 struct FakeSession {
     requests: Mutex<Vec<OutRequest>>,
     body: Vec<u8>,
+    headers: Vec<(String, String)>,
 }
 
 impl FakeSession {
     fn new(body: &[u8]) -> Arc<FakeSession> {
+        FakeSession::with_headers(body, &[("Content-Type", "text/plain")])
+    }
+
+    fn with_headers(body: &[u8], headers: &[(&str, &str)]) -> Arc<FakeSession> {
         Arc::new(FakeSession {
             requests: Mutex::new(Vec::new()),
             body: body.to_vec(),
+            headers: headers
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
         })
     }
 
@@ -257,7 +266,7 @@ impl HttpClient for FakeSession {
         self.requests.lock().unwrap().push(req.clone());
         Ok(RawResponse {
             status: 200,
-            headers: vec![("Content-Type".into(), "text/plain".into())],
+            headers: self.headers.clone(),
             body: self.body.clone(),
         })
     }
@@ -266,6 +275,10 @@ impl HttpClient for FakeSession {
 /// A module that makes `request` (an object or an array) and answers the
 /// response, read back with http_take.
 fn http_module(h: &Host, request: &Value) -> pulzr_package_host::Module {
+    http_module_to(h, request, &["api.example.com"])
+}
+
+fn http_module_to(h: &Host, request: &Value, hosts: &[&str]) -> pulzr_package_host::Module {
     let req = request.to_string();
     let esc = req.replace('\\', "\\\\").replace('"', "\\\"");
     let source = format!(
@@ -282,7 +295,7 @@ fn http_module(h: &Host, request: &Value) -> pulzr_package_host::Module {
         i64.const 16384 i64.const 32 i64.shl local.get $n i64.extend_i32_u i64.or))"#,
         req.len()
     );
-    let spec = json!({"imports": ["http"], "http": {"hosts": ["api.example.com"]}});
+    let spec = json!({"imports": ["http"], "http": {"hosts": hosts}});
     h.load(&wat::parse_str(source).unwrap(), &spec, "module")
         .unwrap()
 }
@@ -365,6 +378,54 @@ fn http_refuses_what_is_not_declared() {
         );
     }
     assert!(session.requests().is_empty());
+}
+
+#[test]
+fn http_refuses_a_host_a_url_parser_reads_otherwise() {
+    let h = host();
+    let session = FakeSession::new(b"pong s3cret");
+    for url in [
+        "https://evil.com\\.example.com/x",
+        "https://evil.com%2f.example.com/",
+        "https://evil.com\t.example.com/",
+        "https://evil.com_.example.com/",
+    ] {
+        let answer = http_module_to(&h, &json!({ "url": url }), &["*.example.com"])
+            .instance("x", with_http(&session))
+            .call(&tick(), Some(&creds(json!({"api_key": "k"}))))
+            .unwrap();
+        assert_eq!(
+            Value::Object(answer),
+            json!({"status": 0, "error": "only *.example.com, over HTTPS"}),
+            "{url}"
+        );
+    }
+    assert!(session.requests().is_empty());
+}
+
+#[test]
+fn http_hides_what_it_filled_in_wherever_it_is_echoed() {
+    let h = host();
+    let basic = "czNjcmV0OnMzY3JldA=="; // base64 of s3cret:s3cret
+    let auth = format!("Basic {basic}");
+    let session = FakeSession::with_headers(
+        auth.as_bytes(),
+        &[("X-Echo", "s3cret"), ("X-Auth", auth.as_str())],
+    );
+    let m = http_module(
+        &h,
+        &json!({"url": "https://api.example.com/",
+                "headers": {"Authorization": "Basic {{basic:api_key:api_key}}"}}),
+    );
+    let answer = m
+        .instance("org-a", with_http(&session))
+        .call(&tick(), Some(&creds(json!({"api_key": "s3cret"}))))
+        .unwrap();
+    assert_eq!(
+        Value::Object(answer),
+        json!({"status": 200, "headers": {"x-echo": "[credential]", "x-auth": "Basic [credential]"},
+               "body": "Basic [credential]"})
+    );
 }
 
 #[test]

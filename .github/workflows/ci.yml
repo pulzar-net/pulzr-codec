@@ -22,7 +22,7 @@ env:
   CARGO_TERM_COLOR: always
   # pulzr-package-sdk at the commit this repository is checked against: its
   # worked native codec, and the host pulzr-package-host matches.
-  SDK_REF: ff72dd662b2892ddaebc39f348307abe06520d8d
+  SDK_REF: bc58468765432a898bc4a7aa4b6d8252964aec63
 
 jobs:
   test:
@@ -88,6 +88,8 @@ jobs:
             . -> target
             sdk -> target
       - name: pulzr_host's own tests, against this host
+        env:
+          PULZR_SDK_LOGIN_ANSWERS: ${{ github.workspace }}/sdk/python/tests/login_answers.json
         run: cargo test --release --locked -p pulzr-package-host
       - run: cargo build --release --locked -p pulzr-package-host --bin pulzr-package-host
       - name: pulzr-pkg, and pulzr_host to compare with

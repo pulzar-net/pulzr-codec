@@ -23,7 +23,9 @@ use base64::Engine as _;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use std::collections::BTreeSet;
 use std::future::Future;
+use std::sync::Mutex;
 use wasmtime::{Caller, Linker, Store, StoreLimits, StoreLimitsBuilder, format_err};
 
 /// The most steps a recipe has, and a module may take.
@@ -56,6 +58,11 @@ pub struct Recipe {
     pub wasm: Option<Map<String, Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub telnet: Option<Telnet>,
+    /// The credentials it names that the manifest says are not secret
+    /// (`Recipe::all` reads them); every other one is kept out of what a
+    /// login hands on.
+    #[serde(skip)]
+    pub public: BTreeSet<String>,
     /// A request that shows the session works.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check: Option<Probe>,
@@ -126,6 +133,7 @@ pub fn telnet_plan(recipe: &Recipe, creds: &Credentials) -> Result<TelnetPlan, L
         .filter(|(k, _)| recipe.credentials.contains(k))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
+    let secrets = Secrets::new(recipe, &creds);
     let plan = (|| {
         recipe.validate()?;
         let t = recipe.telnet.as_ref().ok_or("not a telnet recipe")?;
@@ -133,6 +141,7 @@ pub fn telnet_plan(recipe: &Recipe, creds: &Credentials) -> Result<TelnetPlan, L
         let v = Values {
             creds: &creds,
             vars: &none,
+            secrets: &secrets,
         };
         let or = |p: &Option<String>, d: &[&str]| match p {
             Some(p) => vec![p.clone()],
@@ -147,7 +156,7 @@ pub fn telnet_plan(recipe: &Recipe, creds: &Credentials) -> Result<TelnetPlan, L
             failure: t.failure.clone(),
         })
     })();
-    plan.map_err(|e| LoginError(scrub(&e, &creds)))
+    plan.map_err(|e| LoginError(scrub_all(&e, &creds, &secrets)))
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -475,19 +484,27 @@ fn urlenc(b: &[u8]) -> String {
 struct Values<'a> {
     creds: &'a Credentials,
     vars: &'a IndexMap<String, String>,
+    secrets: &'a Secrets,
 }
 
-fn eval(e: &Expr, v: &Values<'_>) -> Result<Vec<u8>, String> {
+/// An expression's bytes, and whether they hold a secret credential. What
+/// reads a secret back (basic, `b64:`, `urlenc:`) joins the secrets.
+fn eval(e: &Expr, v: &Values<'_>) -> Result<(Vec<u8>, bool), String> {
     use sha2::Digest;
+    let secret = |n: &String| v.secrets.names.contains(n);
     Ok(match e {
         Expr::Terms(ts) => {
             let mut out = Vec::new();
+            let mut held = false;
             for t in ts {
                 match t {
-                    Term::Credential(n) => out.extend(
-                        str_of(v.creds.get(n).ok_or_else(|| format!("no credential {n}"))?)
-                            .into_bytes(),
-                    ),
+                    Term::Credential(n) => {
+                        held |= secret(n);
+                        out.extend(
+                            str_of(v.creds.get(n).ok_or_else(|| format!("no credential {n}"))?)
+                                .into_bytes(),
+                        )
+                    }
                     Term::Var(n) => out.extend(
                         v.vars
                             .get(n)
@@ -497,7 +514,7 @@ fn eval(e: &Expr, v: &Values<'_>) -> Result<Vec<u8>, String> {
                     Term::Literal(s) => out.extend(s.as_bytes()),
                 }
             }
-            out
+            (out, held)
         }
         Expr::Basic(u, p) => {
             let get = |n: &String| {
@@ -506,20 +523,32 @@ fn eval(e: &Expr, v: &Values<'_>) -> Result<Vec<u8>, String> {
                     .map(str_of)
                     .ok_or_else(|| format!("no credential {n}"))
             };
-            base64::engine::general_purpose::STANDARD
-                .encode(format!("{}:{}", get(u)?, get(p)?))
-                .into_bytes()
+            let out = base64::engine::general_purpose::STANDARD.encode(format!(
+                "{}:{}",
+                get(u)?,
+                get(p)?
+            ));
+            let held = secret(u) || secret(p);
+            if held {
+                v.secrets.add(out.clone());
+            }
+            (out.into_bytes(), held)
         }
         Expr::Apply(f, inner) => {
-            let x = eval(inner, v)?;
+            let (x, held) = eval(inner, v)?;
+            let readable = |out: String| {
+                if held {
+                    v.secrets.add(out.clone());
+                }
+                (out.into_bytes(), held)
+            };
             match f {
-                Func::Md5Hex => hex::encode(md5::Md5::digest(&x)).into_bytes(),
-                Func::Sha1Hex => hex::encode(sha1::Sha1::digest(&x)).into_bytes(),
-                Func::Sha256Hex => hex::encode(sha2::Sha256::digest(&x)).into_bytes(),
-                Func::B64 => base64::engine::general_purpose::STANDARD
-                    .encode(&x)
-                    .into_bytes(),
-                Func::UrlEnc => urlenc(&x).into_bytes(),
+                // A digest does not give the secret back.
+                Func::Md5Hex => (hex::encode(md5::Md5::digest(&x)).into_bytes(), false),
+                Func::Sha1Hex => (hex::encode(sha1::Sha1::digest(&x)).into_bytes(), false),
+                Func::Sha256Hex => (hex::encode(sha2::Sha256::digest(&x)).into_bytes(), false),
+                Func::B64 => readable(base64::engine::general_purpose::STANDARD.encode(&x)),
+                Func::UrlEnc => readable(urlenc(&x)),
             }
         }
     })
@@ -530,7 +559,7 @@ fn render(t: &str, v: &Values<'_>) -> Result<String, String> {
     for p in parse_template(t)? {
         match p {
             Piece::Text(s) => out.extend(s.into_bytes()),
-            Piece::Expr(e) => out.extend(eval(&e, v)?),
+            Piece::Expr(e) => out.extend(eval(&e, v)?.0),
         }
     }
     Ok(String::from_utf8_lossy(&out).into_owned())
@@ -539,7 +568,7 @@ fn render(t: &str, v: &Values<'_>) -> Result<String, String> {
 // -- checking a recipe -----------------------------------------------------------------
 
 fn is_path(p: &str) -> bool {
-    p.starts_with('/') && !p.starts_with("//") && !p.contains(['\r', '\n'])
+    p.starts_with('/') && !p.starts_with("//") && !p.contains(['\r', '\n', '\\'])
 }
 
 impl Recipe {
@@ -560,7 +589,9 @@ impl Recipe {
             .flatten()
             .enumerate()
         {
-            out.push(Recipe::from_value(v).map_err(|e| format!("login/{i}: {e}"))?);
+            let mut r = Recipe::from_value(v).map_err(|e| format!("login/{i}: {e}"))?;
+            r.public = public_credentials(manifest);
+            out.push(r);
         }
         Ok(out)
     }
@@ -752,43 +783,118 @@ fn capture(c: &Capture, r: &LoginResponse, jar: &Jar) -> Option<String> {
     }
 }
 
-/// Every credential value of four characters or more, longest first.
-fn secrets(creds: &Credentials) -> Vec<String> {
-    let mut s: Vec<String> = creds
+/// The credentials a manifest describes and does not mark secret
+/// (`writeOnly`, `format: password`). A manifest that marks none has every
+/// one secret.
+pub fn public_credentials(manifest: &Value) -> BTreeSet<String> {
+    let Some(props) = manifest
+        .pointer("/credentials/properties")
+        .and_then(Value::as_object)
+    else {
+        return BTreeSet::new();
+    };
+    let marked = |p: &Value| {
+        p.get("writeOnly") == Some(&Value::Bool(true))
+            || p.get("format").and_then(Value::as_str) == Some("password")
+    };
+    if !props.values().any(marked) {
+        return BTreeSet::new();
+    }
+    props
+        .iter()
+        .filter(|(_, p)| !marked(p))
+        .map(|(k, _)| k.clone())
+        .collect()
+}
+
+/// What a login keeps out of what it hands on, and refuses in a session: the
+/// secret credentials' values of four characters or more, and what a
+/// template made of them that reads them back.
+struct Secrets {
+    names: BTreeSet<String>,
+    values: Mutex<Vec<String>>,
+}
+
+impl Secrets {
+    fn new(recipe: &Recipe, creds: &Credentials) -> Secrets {
+        let s = Secrets {
+            names: creds
+                .keys()
+                .filter(|k| !recipe.public.contains(*k))
+                .cloned()
+                .collect(),
+            values: Mutex::new(Vec::new()),
+        };
+        for (k, v) in creds {
+            if s.names.contains(k) {
+                s.add(str_of(v));
+            }
+        }
+        s
+    }
+
+    fn add(&self, v: String) {
+        let mut l = self.values.lock().unwrap_or_else(|e| e.into_inner());
+        if v.chars().count() >= 4 && !l.contains(&v) {
+            l.push(v);
+            l.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        }
+    }
+
+    fn list(&self) -> Vec<String> {
+        self.values
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn scrub(&self, text: &str) -> String {
+        let mut t = text.to_string();
+        for s in self.list() {
+            t = t.replace(&s, "[credential]");
+        }
+        t
+    }
+
+    fn holds(&self, text: &str) -> bool {
+        self.list().iter().any(|s| text.contains(s.as_str()))
+    }
+}
+
+/// An error as it is reported: every credential value hidden, secret or not.
+fn scrub_all(text: &str, creds: &Credentials, secrets: &Secrets) -> String {
+    let mut all: Vec<String> = creds
         .values()
         .map(str_of)
         .filter(|v| v.chars().count() >= 4)
         .collect();
-    s.sort_by(|a, b| b.len().cmp(&a.len()));
-    s
-}
-
-fn scrub(text: &str, creds: &Credentials) -> String {
-    let mut t = text.to_string();
-    for s in secrets(creds) {
+    all.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    let mut t = secrets.scrub(text);
+    for s in all {
         t = t.replace(&s, "[credential]");
     }
     t
 }
 
-/// A device's response as the module reads it: any credential it echoes
+/// A device's response as the module reads it: any secret it echoes
 /// replaced, as `pz.http` replaces it.
-fn scrub_value(v: Value, creds: &Credentials) -> Value {
+fn scrub_value(v: Value, secrets: &Secrets) -> Value {
     match v {
-        Value::String(s) => Value::String(scrub(&s, creds)),
+        Value::String(s) => Value::String(secrets.scrub(&s)),
+        Value::Array(a) => Value::Array(a.into_iter().map(|v| scrub_value(v, secrets)).collect()),
         Value::Object(m) => Value::Object(
             m.into_iter()
-                .map(|(k, v)| (k, scrub_value(v, creds)))
+                .map(|(k, v)| (k, scrub_value(v, secrets)))
                 .collect(),
         ),
         other => other,
     }
 }
 
-fn refuse_credentials(s: &Session, creds: &Credentials) -> Result<(), String> {
-    let all = secrets(creds);
-    let holds = |v: &str| all.iter().any(|x| v.contains(x.as_str()));
-    if s.cookies.iter().any(|c| holds(&c.value)) || s.headers.iter().any(|(_, v)| holds(v)) {
+fn refuse_credentials(s: &Session, secrets: &Secrets) -> Result<(), String> {
+    if s.cookies.iter().any(|c| secrets.holds(&c.value))
+        || s.headers.iter().any(|(_, v)| secrets.holds(v))
+    {
         return Err("the session holds a credential; refused".into());
     }
     Ok(())
@@ -805,6 +911,10 @@ fn status_ok(want: &[u16], got: u16) -> bool {
 /// Signs in with `recipe` on the origin `t` sends to; `origin` is what a
 /// module is told (`https://10.0.0.5`), `module` the package's for a `wasm`
 /// recipe. `creds` may hold more than the recipe names: it is given only those.
+///
+/// A `wasm` recipe runs the module on the polling thread, each step for up to
+/// its fuel: poll this from a thread an executor can spare
+/// (`spawn_blocking`), not from one of its workers.
 pub async fn run<T: Transport>(
     recipe: &Recipe,
     module: Option<&Module>,
@@ -817,13 +927,14 @@ pub async fn run<T: Transport>(
         .filter(|(k, _)| recipe.credentials.contains(k))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
+    let secrets = Secrets::new(recipe, &creds);
     let out = async {
         recipe.validate()?;
         let session = match (&recipe.form, &recipe.wasm) {
-            (Some(form), _) => run_form(form, &creds, t).await?,
+            (Some(form), _) => run_form(form, &creds, &secrets, t).await?,
             (None, Some(_)) => {
                 let m = module.ok_or("a wasm recipe needs the package's module")?;
-                run_wasm(&recipe.id, m, &creds, origin, t).await?
+                run_wasm(&recipe.id, m, &creds, &secrets, origin, t).await?
             }
             _ => {
                 return Err(
@@ -831,7 +942,7 @@ pub async fn run<T: Transport>(
                 );
             }
         };
-        refuse_credentials(&session, &creds)?;
+        refuse_credentials(&session, &secrets)?;
         if let Some(p) = &recipe.check {
             let mut headers = Vec::new();
             session.apply(&mut headers);
@@ -853,20 +964,32 @@ pub async fn run<T: Transport>(
         Ok::<Session, String>(session)
     }
     .await;
-    out.map_err(|e| LoginError(scrub(&e, &creds)))
+    out.map_err(|e| LoginError(scrub_all(&e, &creds, &secrets)))
 }
 
 async fn run_form<T: Transport>(
     form: &Form,
     creds: &Credentials,
+    secrets: &Secrets,
     t: &T,
 ) -> Result<Session, String> {
     let mut vars: IndexMap<String, String> = IndexMap::new();
     let mut jar = Jar::default();
     for (i, s) in form.steps.iter().enumerate() {
         let at = format!("step {i}");
-        let v = Values { creds, vars: &vars };
+        let v = Values {
+            creds,
+            vars: &vars,
+            secrets,
+        };
         let path = render(&s.path, &v).map_err(|e| format!("{at}: {e}"))?;
+        // A capture can make `/{{var.x}}` another origin, or echo a secret.
+        if !is_path(&path) {
+            return Err(format!("{at}: the path is not one on the device"));
+        }
+        if secrets.holds(&path) {
+            return Err(format!("{at}: a path may not hold a credential"));
+        }
         let mut headers = Vec::new();
         for (k, h) in &s.headers {
             headers.push((k.clone(), render(h, &v).map_err(|e| format!("{at}: {e}"))?));
@@ -922,7 +1045,11 @@ async fn run_form<T: Transport>(
             vars.insert(name.clone(), got);
         }
     }
-    let v = Values { creds, vars: &vars };
+    let v = Values {
+        creds,
+        vars: &vars,
+        secrets,
+    };
     let mut headers = Vec::new();
     for (k, h) in &form.session.headers {
         headers.push((k.clone(), render(h, &v)?));
@@ -952,7 +1079,7 @@ pub enum LoginAnswer {
 
 fn string_map(v: Option<&Value>, what: &str) -> Result<Vec<(String, String)>, String> {
     match v {
-        None => Ok(vec![]),
+        None | Some(Value::Null) => Ok(vec![]),
         Some(Value::Object(m)) => m
             .iter()
             .map(|(k, v)| match v {
@@ -988,11 +1115,14 @@ pub fn read_answer(answer: &Map<String, Value>) -> Result<LoginAnswer, String> {
         };
         let mut out = Vec::new();
         for r in a {
-            let method = r
-                .get("method")
-                .and_then(Value::as_str)
-                .unwrap_or("GET")
-                .to_string();
+            let Some(r) = r.as_object() else {
+                return Err("a login request is an object".into());
+            };
+            let method = match r.get("method") {
+                None => "GET".to_string(),
+                Some(Value::String(m)) => m.clone(),
+                Some(_) => return Err("a login request's method is text".into()),
+            };
             if !crate::http::METHODS.contains(&method.as_str()) {
                 return Err(format!("{method} is not a request a login makes"));
             }
@@ -1013,9 +1143,11 @@ pub fn read_answer(answer: &Map<String, Value>) -> Result<LoginAnswer, String> {
         }
         return Ok(LoginAnswer::Requests(out));
     }
-    let s = &l["session"];
+    let Some(s) = l["session"].as_object() else {
+        return Err("login.session is an object".into());
+    };
     let (jar, cookies) = match s.get("cookies") {
-        None => (false, vec![]),
+        None | Some(Value::Null) => (false, vec![]),
         Some(Value::Bool(b)) => (*b, vec![]),
         Some(Value::Array(a)) => (
             false,
@@ -1159,6 +1291,7 @@ async fn run_wasm<T: Transport>(
     id: &str,
     m: &Module,
     creds: &Credentials,
+    secrets: &Secrets,
     origin: &str,
     t: &T,
 ) -> Result<Session, String> {
@@ -1169,7 +1302,11 @@ async fn run_wasm<T: Transport>(
     // its requests name them as placeholders, filled in here.
     let names: Vec<&String> = creds.keys().collect();
     let none = IndexMap::new();
-    let values = Values { creds, vars: &none };
+    let values = Values {
+        creds,
+        vars: &none,
+        secrets,
+    };
     for step in 0..MAX_STEPS {
         let event = json!({"event": "login", "recipe": id, "origin": origin,
                            "credentials": names, "step": step, "responses": responses});
@@ -1223,7 +1360,7 @@ async fn run_wasm<T: Transport>(
                     }
                     let resp = t.send(r).await.map_err(|e| format!("step {step}: {e}"))?;
                     jar.absorb(&resp);
-                    responses.push(scrub_value(response_value(&resp), creds));
+                    responses.push(scrub_value(response_value(&resp), secrets));
                 }
             }
         }

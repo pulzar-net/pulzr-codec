@@ -7,7 +7,8 @@
 //! session, a clock) is called back from here with the GIL taken; a call into
 //! a module runs with it released.
 
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use pulzr_package_host::http::{Cache, Failure, HttpClient, OutRequest, RawResponse};
 use pulzr_package_host::state::{MemoryState, StateStore};
@@ -381,37 +382,53 @@ impl Module {
             monotonic: monotonic.map(py_clock),
             labels: object(labels)?,
         };
+        let inner = self.inner.instance(install, opts);
         Ok(Instance {
-            inner: Mutex::new(self.inner.instance(install, opts)),
+            name: inner.name().to_string(),
+            install: inner.install().to_string(),
+            resting_until: AtomicU64::new(inner.resting_until().to_bits()),
+            inner: Mutex::new(inner),
         })
     }
 }
 
+/// The instance's lock is only ever waited on with the GIL released: a call
+/// holds it while its Python callbacks take the GIL. What getters read is
+/// kept outside it, so they never wait out a call.
 #[pyclass(frozen, module = "pulzr_package_host._core")]
 struct Instance {
+    name: String,
+    install: String,
+    resting_until: AtomicU64,
     inner: Mutex<host::Instance>,
+}
+
+/// A panic in one call leaves the instance usable for the next.
+fn lock(m: &Mutex<host::Instance>) -> MutexGuard<'_, host::Instance> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[pymethods]
 impl Instance {
     #[getter]
-    fn name(&self) -> String {
-        self.inner.lock().unwrap().name().to_string()
+    fn name(&self) -> &str {
+        &self.name
     }
 
     #[getter]
-    fn install(&self) -> String {
-        self.inner.lock().unwrap().install().to_string()
+    fn install(&self) -> &str {
+        &self.install
     }
 
     #[getter]
     fn resting_until(&self) -> f64 {
-        self.inner.lock().unwrap().resting_until()
+        f64::from_bits(self.resting_until.load(Ordering::Acquire))
     }
 
     /// The live instance's memory in 64 KiB pages, or None between instances.
-    fn memory_pages(&self) -> Option<u64> {
-        self.inner.lock().unwrap().memory_pages()
+    /// Waits for a call in progress, with the GIL released.
+    fn memory_pages(&self, py: Python<'_>) -> Option<u64> {
+        py.detach(|| lock(&self.inner).memory_pages())
     }
 
     /// The answer to `event` (JSON) as JSON, or None after any failure.
@@ -424,8 +441,13 @@ impl Instance {
     ) -> PyResult<Option<String>> {
         let event = parse(event)?;
         let creds: Option<Credentials> = credentials.map(|c| object(Some(c))).transpose()?;
-        let inner = &self.inner;
-        let answer = py.detach(|| inner.lock().unwrap().call(&event, creds.as_ref()));
+        let answer = py.detach(|| {
+            let mut inner = lock(&self.inner);
+            let answer = inner.call(&event, creds.as_ref());
+            self.resting_until
+                .store(inner.resting_until().to_bits(), Ordering::Release);
+            answer
+        });
         Ok(answer.map(|a| Value::Object(a).to_string()))
     }
 }

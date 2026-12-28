@@ -192,9 +192,10 @@ fn substitute(
                             return Err(Refused("no credential for that basic placeholder".into()));
                         };
                         let (u, p) = (str_of(u), str_of(p));
-                        out.push_str(
-                            &base64::engine::general_purpose::STANDARD.encode(format!("{u}:{p}")),
-                        );
+                        let encoded =
+                            base64::engine::general_purpose::STANDARD.encode(format!("{u}:{p}"));
+                        out.push_str(&encoded);
+                        used.insert(encoded);
                         used.insert(u);
                         used.insert(p);
                     }
@@ -214,7 +215,10 @@ fn substitute(
 /// (`^https://([^/:?#@]+)(:443)?([/?#].*)?$`).
 fn url_host(url: &str) -> Option<&str> {
     let rest = url.strip_prefix("https://")?;
-    let end = rest.find(['/', ':', '?', '#', '@']).unwrap_or(rest.len());
+    // A host that a URL parser could read otherwise (`\\`, `%`) never passes.
+    let end = rest
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '-'))
+        .unwrap_or(rest.len());
     if end == 0 {
         return None;
     }
@@ -231,6 +235,14 @@ fn url_host(url: &str) -> Option<&str> {
     // `.*$`: no line break, but for one at the very end.
     let body = tail.strip_suffix('\n').unwrap_or(tail);
     (!body.contains('\n')).then_some(&rest[..end])
+}
+
+/// Whether the URL parser the request is made with reads `host` from `url`.
+fn dialled(url: &str, host: &str) -> bool {
+    url::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.eq_ignore_ascii_case(host)))
+        .unwrap_or(false)
 }
 
 /// One install's requests to the `hosts` its manifest declares.
@@ -349,7 +361,7 @@ impl Http {
             .to_uppercase();
         let url = get("url").map(str_of).unwrap_or_default();
         match url_host(&url) {
-            Some(h) if self.allowed(h) => {}
+            Some(h) if self.allowed(h) && dialled(&url, h) => {}
             _ => {
                 let hosts: Vec<&str> = self.hosts.iter().map(String::as_str).collect();
                 let hosts = if hosts.is_empty() {
@@ -445,14 +457,18 @@ impl Http {
         if r.body.len() > MAX_BODY {
             return Ok(json!({"status": 0, "error": "The response is too large."}));
         }
-        let mut text = String::from_utf8_lossy(&r.body).into_owned();
         let mut secrets: Vec<String> = used.into_iter().collect();
         secrets.extend(creds.values().map(str_of));
-        secrets.sort_by(|a, b| b.len().cmp(&a.len()).then(a.cmp(b)));
+        secrets.retain(|s| s.chars().count() >= 4);
+        secrets.sort_by_key(|s| (std::cmp::Reverse(s.chars().count()), s.clone()));
         secrets.dedup();
-        for s in secrets.iter().filter(|s| s.chars().count() >= 4) {
-            text = text.replace(s.as_str(), "[credential]");
-        }
+        let scrub = |mut text: String| {
+            for s in &secrets {
+                text = text.replace(s.as_str(), "[credential]");
+            }
+            text
+        };
+        let text = scrub(String::from_utf8_lossy(&r.body).into_owned());
         let mut hs = Map::new();
         for (k, v) in r.headers {
             let k = k.to_lowercase();
@@ -464,6 +480,11 @@ impl Http {
                 _ => {
                     hs.insert(k, Value::String(v));
                 }
+            }
+        }
+        for v in hs.values_mut() {
+            if let Value::String(s) = v {
+                *s = scrub(std::mem::take(s));
             }
         }
         let out = json!({"status": r.status, "headers": hs, "body": text});

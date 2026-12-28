@@ -1,8 +1,11 @@
 """What the binding adds over pulzr_host's own tests: a service's Python
-state store and cache are called back, a MemoryState stays native, and
-LoadError is pulzr_host's."""
+state store and cache are called back, a MemoryState stays native, LoadError
+is pulzr_host's, and an instance read during a call never stops the
+process."""
 
 import json
+import threading
+import time
 
 import pytest
 import wasmtime
@@ -77,3 +80,25 @@ def test_usage_rows_are_pulzr_host_s():
     assert (install, name, labels) == ('x', 'module', {'org': 'o'})
     assert list(counts) == list(h.FIELDS) and counts['calls'] == 1 and len(day) == 10
     assert json.dumps(host.usage.drain()) == '[]'
+
+
+def test_an_instance_read_during_a_call_never_waits_on_it():
+    class Slow(Recording):
+        def get(self, install, key):
+            time.sleep(1)
+            return super().get(install, key)
+
+    data = '(data (i32.const 2048) "k") (data (i32.const 2056) "v")'
+    body = '(drop (call $get (i32.const 2048) (i32.const 1) (i32.const 3000) (i32.const 8)))'
+    m = h.Host().load(module(body, STATE, data), {'imports': ['state'], 'limits': {'stateKiB': 1}})
+    instance = m.instance('org-a', state=Slow())
+    answers = []
+    call = threading.Thread(target=lambda: answers.append(instance.call({'event': 'tick'})), daemon=True)
+    call.start()
+    time.sleep(0.2)
+    began = time.monotonic()
+    assert (instance.install, instance.resting_until) == ('org-a', 0.0) and instance.name
+    assert time.monotonic() - began < 0.5, 'a getter waited out the call'
+    assert instance.exports['memory'].size() in (1, None), 'waited for the call, the GIL released'
+    call.join(5)
+    assert answers == [{}]

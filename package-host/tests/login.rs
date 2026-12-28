@@ -6,6 +6,7 @@ use pulzr_package_host::login::{
 };
 use pulzr_package_host::{Host, MAX_FUEL};
 use serde_json::{Map, Value, json};
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::sync::Mutex;
 
@@ -406,4 +407,147 @@ fn a_telnet_recipe_is_planned_for_the_forwarder() {
                        "telnet": {"user": "a", "password": "b"}})),
         "a recipe is a form, a wasm or a telnet one, exactly one"
     );
+}
+
+/// A device that answers each request with what `f` makes of it.
+struct Answers(fn(&LoginRequest) -> LoginResponse);
+
+impl Transport for Answers {
+    async fn send(&self, r: LoginRequest) -> Result<LoginResponse, String> {
+        Ok((self.0)(&r))
+    }
+}
+
+#[test]
+fn a_rendered_path_is_checked_again() {
+    let recipe = Recipe::from_value(&json!({
+        "id": "web", "credentials": ["username", "password"],
+        "form": {
+            "steps": [
+                {"path": "/start", "capture": {"next": {"from": "body", "after": "next=", "before": ";"}}},
+                {"method": "POST", "path": "/{{var.next}}", "body": "p={{credential.password}}"}
+            ],
+            "session": {"cookies": true}
+        }
+    }))
+    .unwrap();
+    for (next, want) in [
+        ("/evil.com/x", "step 1: the path is not one on the device"),
+        ("\\evil.com", "step 1: the path is not one on the device"),
+        ("x?p=s3cret!", "step 1: a path may not hold a credential"),
+    ] {
+        static NEXT: Mutex<String> = Mutex::new(String::new());
+        *NEXT.lock().unwrap() = next.to_string();
+        let device = Answers(|_| answer(200, &[], &format!("next={};", NEXT.lock().unwrap())));
+        let err = block_on(login::run(
+            &recipe,
+            None,
+            &creds("s3cret!"),
+            "https://10.0.0.5",
+            &device,
+        ))
+        .unwrap_err();
+        assert_eq!(err.0, want, "{next}");
+    }
+    assert_eq!(
+        Recipe::from_value(
+            &json!({"id": "web", "form": {"steps": [{"path": "/\\evil.com"}],
+                                                          "session": {"cookies": true}}})
+        )
+        .unwrap_err(),
+        "step 0: path is a path on the device, starting with /"
+    );
+}
+
+#[test]
+fn a_credential_the_manifest_does_not_mark_secret_may_be_in_a_session() {
+    let manifest = json!({
+        "credentials": {"type": "object", "properties": {
+            "username": {"type": "string"},
+            "password": {"type": "string", "writeOnly": true}}},
+        "login": [{"id": "web", "credentials": ["username", "password"],
+                   "form": {"steps": [{"method": "POST", "path": "/login",
+                                       "body": "u={{credential.username}}&p={{credential.password}}"}],
+                            "session": {"cookies": true}}}]
+    });
+    let device = Answers(|_| answer(200, &[("Set-Cookie", "user=admin")], "/administrator"));
+    let recipes = Recipe::all(&manifest).unwrap();
+    assert_eq!(recipes[0].public, BTreeSet::from(["username".to_string()]));
+    let session = block_on(login::run(
+        &recipes[0],
+        None,
+        &creds("s3cret!"),
+        "https://10.0.0.5",
+        &device,
+    ))
+    .unwrap();
+    assert_eq!(session.cookies[0].value, "admin");
+    // Read alone, with no manifest to say so, every credential is secret.
+    let alone = Recipe::from_value(&manifest["login"][0]).unwrap();
+    let err = block_on(login::run(
+        &alone,
+        None,
+        &creds("s3cret!"),
+        "https://10.0.0.5",
+        &device,
+    ))
+    .unwrap_err();
+    assert_eq!(err.0, "the session holds a credential; refused");
+    // A manifest that marks none secret has every one secret.
+    let mut unmarked = manifest.clone();
+    unmarked["credentials"]["properties"]["password"] = json!({"type": "string"});
+    assert!(login::public_credentials(&unmarked).is_empty());
+}
+
+#[test]
+fn what_reads_a_secret_back_is_kept_out_of_a_session() {
+    for body in [
+        "t={{b64:credential.password}}",
+        "t={{basic:username:password}}",
+        "t={{urlenc:credential.password}}",
+    ] {
+        let recipe = Recipe::from_value(&json!({
+            "id": "web", "credentials": ["username", "password"],
+            "form": {"steps": [{"method": "POST", "path": "/login", "body": body}],
+                     "session": {"cookies": true}}
+        }))
+        .unwrap();
+        // The device sets what it was sent as its session cookie.
+        let device = Answers(|r| {
+            let sent = String::from_utf8(r.body.clone().unwrap_or_default()).unwrap();
+            let cookie = format!("tok={}", sent.strip_prefix("t=").unwrap());
+            answer(200, &[("Set-Cookie", cookie.as_str())], "")
+        });
+        let err = block_on(login::run(
+            &recipe,
+            None,
+            &creds("s3cret!"),
+            "https://10.0.0.5",
+            &device,
+        ))
+        .unwrap_err();
+        assert_eq!(err.0, "the session holds a credential; refused", "{body}");
+    }
+}
+
+/// The SDK's table of login answers (python/tests/login_answers.json), which
+/// its checker is tested against too. The package-host job sets the path.
+#[test]
+fn login_answers_as_the_sdk_s_shared_table_has_them() {
+    let Ok(path) = std::env::var("PULZR_SDK_LOGIN_ANSWERS") else {
+        eprintln!("PULZR_SDK_LOGIN_ANSWERS is not set: the package-host job checks the table");
+        return;
+    };
+    let table: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let cases = table["cases"].as_array().unwrap();
+    assert!(cases.len() > 40);
+    for case in cases {
+        let got = login::read_answer(case["answer"].as_object().unwrap()).err();
+        assert_eq!(
+            got.as_deref(),
+            case["refused"].as_str(),
+            "{}",
+            case["answer"]
+        );
+    }
 }
