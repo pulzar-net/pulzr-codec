@@ -103,10 +103,16 @@ device (`login::Transport`). A `wasm` recipe's module never holds a
 credential: its requests name them as placeholders, filled in here. Read a
 manifest's recipes with `Recipe::all`, which learns from its `credentials`
 which are secret (`writeOnly`, `format: password`; every one when none is
-marked): those, and what `basic:`, `b64:` and `urlenc:` make of them, are kept
+marked): those, and what `basic:`, `b64:`, `urlenc:` and `json:` make of them, are kept
 out of a session, a module's view of the device and a rendered path. Poll
 `login::run` for a `wasm` recipe from `spawn_blocking`: the module runs on the
-polling thread. A telnet
+polling thread. When the forwarder closes a session, `login::logout_request`
+gives the recipe's `logout`, if it has one, rendered from the values its
+steps captured (`Session.vars`) and carrying the session. `login::rotate` runs a form
+recipe's `rotate` steps in a session with a new password the caller made
+(`{{credential.new_password}}`); the caller then signs in with it, and the
+recipe's check, to prove it took. Roll back on any error from `login::rotate`, not
+only a failed check: the device may already have taken the new password. A telnet
 recipe is run on the forwarder's own session: `login::telnet_plan` gives the
 prompts to wait for and the user and password to send, and
 `login::ends_with_prompt` and `login::holds` match them as literal text. The recipe format is the SDK's
