@@ -69,6 +69,9 @@ pub struct Recipe {
     /// How a proxied answer shows the session is gone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expired: Option<Expired>,
+    /// The request that ends a session, sent as the forwarder closes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logout: Option<Logout>,
 }
 
 fn yes() -> bool {
@@ -292,11 +295,28 @@ pub struct Cookie {
     pub path: Option<String>,
 }
 
+/// A recipe's `logout`: from captured values only, never a credential.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Logout {
+    #[serde(default = "get")]
+    pub method: String,
+    pub path: String,
+    #[serde(default)]
+    pub headers: IndexMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+}
+
 /// What the forwarder keeps and replays on every proxied request.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Session {
     pub cookies: Vec<Cookie>,
     pub headers: Vec<(String, String)>,
+    /// What a form's steps captured, for its `logout`; none that holds a
+    /// secret.
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub vars: IndexMap<String, String>,
 }
 
 impl Session {
@@ -357,6 +377,7 @@ enum Func {
     Sha256Hex,
     B64,
     UrlEnc,
+    Json,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -390,6 +411,7 @@ fn parse_expr(s: &str) -> Result<Expr, String> {
         ("sha256hex:", Func::Sha256Hex),
         ("b64:", Func::B64),
         ("urlenc:", Func::UrlEnc),
+        ("json:", Func::Json),
     ] {
         if let Some(rest) = s.strip_prefix(name) {
             return Ok(Expr::Apply(f, Box::new(parse_expr(rest)?)));
@@ -469,6 +491,13 @@ fn credentials_in(t: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+/// `b` as the inside of a JSON string: `"`, `\\` and control characters
+/// escaped, as Python's `json.dumps(s, ensure_ascii=False)` escapes them.
+fn json_text(b: &[u8]) -> String {
+    let s = serde_json::to_string(&String::from_utf8_lossy(b)).unwrap_or_default();
+    s[1..s.len() - 1].to_string()
+}
+
 fn urlenc(b: &[u8]) -> String {
     let mut out = String::new();
     for c in b {
@@ -488,7 +517,7 @@ struct Values<'a> {
 }
 
 /// An expression's bytes, and whether they hold a secret credential. What
-/// reads a secret back (basic, `b64:`, `urlenc:`) joins the secrets.
+/// reads a secret back (basic, `b64:`, `urlenc:`, `json:`) joins the secrets.
 fn eval(e: &Expr, v: &Values<'_>) -> Result<(Vec<u8>, bool), String> {
     use sha2::Digest;
     let secret = |n: &String| v.secrets.names.contains(n);
@@ -549,6 +578,7 @@ fn eval(e: &Expr, v: &Values<'_>) -> Result<(Vec<u8>, bool), String> {
                 Func::Sha256Hex => (hex::encode(sha2::Sha256::digest(&x)).into_bytes(), false),
                 Func::B64 => readable(base64::engine::general_purpose::STANDARD.encode(&x)),
                 Func::UrlEnc => readable(urlenc(&x)),
+                Func::Json => readable(json_text(&x)),
             }
         }
     })
@@ -699,6 +729,27 @@ impl Recipe {
                 return Err("check: path is a path on the device, starting with /".into());
             }
             no_credential(&p.path, "check: path")?;
+        }
+        if let Some(l) = &self.logout {
+            if self.telnet.is_some() {
+                return Err("a telnet recipe has no logout: closing its session ends it".into());
+            }
+            if !crate::http::METHODS.contains(&l.method.as_str()) {
+                return Err(format!(
+                    "logout: {} is not a method a recipe uses",
+                    l.method
+                ));
+            }
+            if !is_path(&l.path) {
+                return Err("logout: path is a path on the device, starting with /".into());
+            }
+            no_credential(&l.path, "logout: path")?;
+            for v in l.headers.values() {
+                no_credential(v, "logout: a header")?;
+            }
+            if let Some(b) = &l.body {
+                no_credential(b, "logout: body")?;
+            }
         }
         Ok(())
     }
@@ -1061,7 +1112,58 @@ async fn run_form<T: Transport>(
             vec![]
         },
         headers,
+        vars: vars
+            .into_iter()
+            .filter(|(_, v)| !secrets.holds(v))
+            .collect(),
     })
+}
+
+/// The request that ends `session`, for the forwarder to send as it closes
+/// it, or None when the recipe has no `logout`. It carries the session.
+pub fn logout_request(
+    recipe: &Recipe,
+    session: &Session,
+) -> Result<Option<LoginRequest>, LoginError> {
+    let Some(l) = &recipe.logout else {
+        return Ok(None);
+    };
+    let none = Credentials::new();
+    let secrets = Secrets::new(recipe, &none);
+    let v = Values {
+        creds: &none,
+        vars: &session.vars,
+        secrets: &secrets,
+    };
+    let request = (|| {
+        let path = render(&l.path, &v).map_err(|e| format!("logout: {e}"))?;
+        if !is_path(&path) {
+            return Err("logout: the path is not one on the device".to_string());
+        }
+        let mut headers = Vec::new();
+        for (k, h) in &l.headers {
+            headers.push((
+                k.clone(),
+                render(h, &v).map_err(|e| format!("logout: {e}"))?,
+            ));
+        }
+        session.apply(&mut headers);
+        let body = match &l.body {
+            Some(b) => Some(
+                render(b, &v)
+                    .map_err(|e| format!("logout: {e}"))?
+                    .into_bytes(),
+            ),
+            None => None,
+        };
+        Ok(LoginRequest {
+            method: l.method.clone(),
+            path,
+            headers,
+            body,
+        })
+    })();
+    request.map(Some).map_err(LoginError)
 }
 
 /// What a module answers to a `login` event.
@@ -1326,7 +1428,11 @@ async fn run_wasm<T: Transport>(
                 if all {
                     cookies = jar.0.into_values().collect();
                 }
-                return Ok(Session { cookies, headers });
+                return Ok(Session {
+                    cookies,
+                    headers,
+                    vars: IndexMap::new(),
+                });
             }
             LoginAnswer::Requests(reqs) => {
                 responses.clear();

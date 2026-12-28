@@ -131,6 +131,9 @@ fn a_form_signs_in_and_its_session_replays() {
                 },
             ],
             headers: vec![("x-csrf-token".into(), "tok123".into())],
+            vars: [("csrf".to_string(), "tok123".to_string())]
+                .into_iter()
+                .collect(),
         }
     );
     let seen = device.seen.lock().unwrap().clone();
@@ -550,4 +553,104 @@ fn login_answers_as_the_sdk_s_shared_table_has_them() {
             case["answer"]
         );
     }
+}
+
+#[test]
+fn a_logout_ends_the_session_from_captured_values() {
+    let mut v = json!({
+        "id": "web", "credentials": ["username", "password"],
+        "form": {
+            "steps": [{"method": "POST", "path": "/login", "body": "p={{credential.password}}",
+                       "capture": {"token": {"from": "body", "after": "token=", "before": ";"},
+                                   "echo": {"from": "body", "after": "echo=", "before": ";"}}}],
+            "session": {"cookies": true}
+        },
+        "logout": {"method": "POST", "path": "/logout?t={{urlenc:var.token}}",
+                   "headers": {"x-token": "{{var.token}}"}}
+    });
+    let recipe = Recipe::from_value(&v).unwrap();
+    let device = Answers(|_| answer(200, &[("Set-Cookie", "SID=abc")], "token=t 1;echo=s3cret!;"));
+    let session = block_on(login::run(
+        &recipe,
+        None,
+        &creds("s3cret!"),
+        "https://10.0.0.5",
+        &device,
+    ))
+    .unwrap();
+    // A captured value that holds a secret is not kept.
+    assert_eq!(
+        session.vars.iter().collect::<Vec<_>>(),
+        [(&"token".to_string(), &"t 1".to_string())]
+    );
+    let out = login::logout_request(&recipe, &session).unwrap().unwrap();
+    assert_eq!(
+        (out.method.as_str(), out.path.as_str()),
+        ("POST", "/logout?t=t%201")
+    );
+    assert_eq!(
+        out.headers,
+        [
+            ("x-token".to_string(), "t 1".to_string()),
+            ("cookie".to_string(), "SID=abc".to_string())
+        ]
+    );
+    assert_eq!(
+        login::logout_request(&form_recipe(), &session).unwrap(),
+        None
+    );
+    v["logout"] = json!({"path": "/logout", "body": "p={{credential.password}}"});
+    assert_eq!(
+        Recipe::from_value(&v).unwrap_err(),
+        "logout: body may not hold a credential"
+    );
+    v["logout"] = json!({"path": "//evil.com/"});
+    assert_eq!(
+        Recipe::from_value(&v).unwrap_err(),
+        "logout: path is a path on the device, starting with /"
+    );
+}
+
+#[test]
+fn json_escapes_text_for_a_json_string_and_is_kept_out_too() {
+    let recipe = Recipe::from_value(&json!({
+        "id": "web", "credentials": ["username", "password"],
+        "form": {"steps": [{"method": "POST", "path": "/login",
+                            "body": "{\"user\":\"{{json:credential.username}}\",\"pass\":\"{{json:credential.password}}\"}"}],
+                 "session": {"cookies": true}}
+    }))
+    .unwrap();
+    // The device sets what it was sent as its session cookie, so the session is refused.
+    let device = Device::default();
+    let _ = block_on(login::run(
+        &recipe,
+        None,
+        &creds("a\"b\\c\n\u{1}é"),
+        "https://10.0.0.5",
+        &device,
+    ));
+    let sent = device.seen.lock().unwrap()[0].body.clone().unwrap();
+    let sent = String::from_utf8(sent).unwrap();
+    assert_eq!(sent, r#"{"user":"admin","pass":"a\"b\\c\n\u0001é"}"#);
+    let parsed: Value = serde_json::from_str(&sent).unwrap();
+    assert_eq!(parsed["pass"], "a\"b\\c\n\u{1}é");
+    let echo = Answers(|r| {
+        let sent = String::from_utf8(r.body.clone().unwrap_or_default()).unwrap();
+        let pass = sent
+            .split("\"pass\":\"")
+            .nth(1)
+            .unwrap()
+            .trim_end_matches("\"}");
+        let cookie = format!("tok={pass}");
+        answer(200, &[("Set-Cookie", cookie.as_str())], "")
+    });
+    let err = block_on(login::run(
+        &recipe,
+        None,
+        &creds("pa\"ss"),
+        "https://10.0.0.5",
+        &echo,
+    ))
+    .unwrap_err();
+    assert_eq!(err.0, "the session holds a credential; refused");
 }
