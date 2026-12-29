@@ -112,7 +112,11 @@ steps captured (`Session.vars`) and carrying the session. `login::rotate` runs a
 recipe's `rotate` steps in a session with a new password the caller made
 (`{{credential.new_password}}`); the caller then signs in with it, and the
 recipe's check, to prove it took. Roll back on any error from `login::rotate`, not
-only a failed check: the device may already have taken the new password. A telnet
+only a failed check: the device may already have taken the new password. A
+`LoginError` whose `device_failed()` is true is a 5xx that a step or the check
+did not expect: the device broke, not the login. Keep the login, tell the user
+the device failed rather than that it refused, and in a rotation count the device
+unreachable (and still roll back). A telnet
 recipe is run on the forwarder's own session: `login::telnet_plan` gives the
 prompts to wait for and the user and password to send, and
 `login::ends_with_prompt` and `login::holds` match them as literal text. An

@@ -238,7 +238,7 @@ pub fn telnet_plan(recipe: &Recipe, creds: &Credentials) -> Result<TelnetPlan, L
             failure: t.failure.clone(),
         })
     })();
-    plan.map_err(|e| LoginError(scrub_all(&e, &creds, &secrets)))
+    plan.map_err(|e| LoginError(scrub_all(&e, &creds, &secrets), false))
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -467,7 +467,52 @@ impl Session {
 /// Why signing in failed, worded without the response's body and with every
 /// credential replaced by `[credential]`.
 #[derive(Debug, Clone, PartialEq)]
-pub struct LoginError(pub String);
+pub struct LoginError(pub String, bool);
+
+impl LoginError {
+    /// A step or the check got a 5xx it did not expect: the device broke, not
+    /// the login. Keep the login (a rotation counts the device unreachable);
+    /// a rotation still rolls back.
+    pub fn device_failed(&self) -> bool {
+        self.1
+    }
+}
+
+/// A failure inside a login run: the login refused, or the device broken.
+struct Fail {
+    msg: String,
+    device: bool,
+}
+
+impl From<String> for Fail {
+    fn from(msg: String) -> Self {
+        Fail { msg, device: false }
+    }
+}
+
+impl From<&str> for Fail {
+    fn from(msg: &str) -> Self {
+        msg.to_string().into()
+    }
+}
+
+impl Fail {
+    fn scrubbed(self, creds: &Credentials, secrets: &Secrets) -> LoginError {
+        LoginError(scrub_all(&self.msg, creds, secrets), self.device)
+    }
+}
+
+/// A status a step or the check did not expect: a 5xx is the device broken.
+fn not_taken(at: &str, status: u16, refused: String) -> Fail {
+    if status >= 500 {
+        Fail {
+            msg: format!("{at}: status {status}: the device failed"),
+            device: true,
+        }
+    } else {
+        refused.into()
+    }
+}
 
 impl std::fmt::Display for LoginError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1860,16 +1905,17 @@ pub async fn run<T: Transport>(
                 })
                 .await?;
             if !status_ok(&p.status, r.status) {
-                return Err(format!(
-                    "check: status {}: the session does not work",
-                    r.status
+                return Err(not_taken(
+                    "check",
+                    r.status,
+                    format!("check: status {}: the session does not work", r.status),
                 ));
             }
         }
-        Ok::<Session, String>(session)
+        Ok::<Session, Fail>(session)
     }
     .await;
-    out.map_err(|e| LoginError(scrub_all(&e, &creds, &secrets)))
+    out.map_err(|e| e.scrubbed(&creds, &secrets))
 }
 
 /// Runs `steps` in order, capturing into `vars` and keeping cookies in `jar`;
@@ -1885,7 +1931,7 @@ async fn run_steps<T: Transport>(
     jar: &mut Jar,
     extra: &[(String, String)],
     t: &T,
-) -> Result<(), String> {
+) -> Result<(), Fail> {
     for (i, s) in steps.iter().enumerate() {
         let at = format!("{prefix}step {i}");
         let v = Values {
@@ -1896,10 +1942,10 @@ async fn run_steps<T: Transport>(
         let path = render(&s.path, &v).map_err(|e| format!("{at}: {e}"))?;
         // A capture can make `/{{var.x}}` another origin, or echo a secret.
         if !is_path(&path) {
-            return Err(format!("{at}: the path is not one on the device"));
+            return Err(format!("{at}: the path is not one on the device").into());
         }
         if secrets.holds(&path) {
-            return Err(format!("{at}: a path may not hold a credential"));
+            return Err(format!("{at}: a path may not hold a credential").into());
         }
         let mut headers = Vec::new();
         for (k, h) in &s.headers {
@@ -1938,22 +1984,26 @@ async fn run_steps<T: Transport>(
         jar.absorb(&r);
         let e = s.expect.clone().unwrap_or_default();
         if !status_ok(&e.status, r.status) {
-            return Err(format!("{at}: status {}", r.status));
+            return Err(not_taken(
+                &at,
+                r.status,
+                format!("{at}: status {}", r.status),
+            ));
         }
         if let Some(c) = &e.cookie {
             if !jar.0.contains_key(c) {
-                return Err(format!("{at}: no cookie {c}"));
+                return Err(format!("{at}: no cookie {c}").into());
             }
         }
         let text = String::from_utf8_lossy(&r.body[..r.body.len().min(MAX_BODY)]).into_owned();
         if e.body.as_ref().is_some_and(|b| !text.contains(b.as_str())) {
-            return Err(format!("{at}: the page is not the one a {act} leads to"));
+            return Err(format!("{at}: the page is not the one a {act} leads to").into());
         }
         if e.not_body
             .as_ref()
             .is_some_and(|b| text.contains(b.as_str()))
         {
-            return Err(format!("{at}: the device refused the {act}"));
+            return Err(format!("{at}: the device refused the {act}").into());
         }
         for (name, c) in &s.capture {
             let got =
@@ -1969,7 +2019,7 @@ async fn run_form<T: Transport>(
     creds: &Credentials,
     secrets: &Secrets,
     t: &T,
-) -> Result<Session, String> {
+) -> Result<Session, Fail> {
     let mut vars: IndexMap<String, String> = IndexMap::new();
     let mut jar = Jar::default();
     run_steps(
@@ -2054,7 +2104,7 @@ pub async fn rotate<T: Transport>(
         .await
     }
     .await;
-    out.map_err(|e| LoginError(scrub_all(&e, &creds, &secrets)))
+    out.map_err(|e| e.scrubbed(&creds, &secrets))
 }
 
 /// The request that ends `session`, for the forwarder to send as it closes
@@ -2101,7 +2151,7 @@ pub fn logout_request(
             body,
         })
     })();
-    request.map(Some).map_err(LoginError)
+    request.map(Some).map_err(|e| LoginError(e, false))
 }
 
 /// What a module answers to a `login` event.
