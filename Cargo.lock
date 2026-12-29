@@ -1776,6 +1776,7 @@ name = "pulzr-package-host"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
+ "des",
  "hex",
  "indexmap",
  "log",

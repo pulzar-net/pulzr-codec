@@ -408,7 +408,7 @@ fn a_telnet_recipe_is_planned_for_the_forwarder() {
     assert_eq!(
         refused(json!({"id": "c", "wasm": {},
                        "telnet": {"user": "a", "password": "b"}})),
-        "a recipe is a form, a wasm or a telnet one, exactly one"
+        "a recipe is a form, a wasm, a telnet, an http or an inject one, exactly one"
     );
 }
 
@@ -814,4 +814,138 @@ fn a_new_password_is_secret_whatever_the_manifest_says() {
     ))
     .unwrap_err();
     assert_eq!(err.0, "rotate: step 1: a path may not hold a credential");
+}
+
+/// pulzr-package-sdk's shared table of login recipes and what they do:
+/// what the checker refuses, what a template renders to, an inject recipe's
+/// rules on a request and an answer, and the answer to an HTTP challenge.
+/// pulzr_pkg.login and wg-gateway-link are tested against it too. The
+/// package-host job sets the path.
+#[test]
+fn login_recipes_as_the_sdk_s_shared_table_has_them() {
+    let Ok(path) = std::env::var("PULZR_SDK_LOGIN_RECIPES") else {
+        eprintln!("PULZR_SDK_LOGIN_RECIPES is not set: the package-host job checks the table");
+        return;
+    };
+    let table: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let creds = |c: &Value| c.as_object().unwrap().clone();
+    for case in table["recipes"].as_array().unwrap() {
+        let got = Recipe::from_value(&case["recipe"]).err();
+        assert_eq!(
+            got.as_deref(),
+            case["refused"].as_str(),
+            "{}",
+            case["about"]
+        );
+    }
+    for case in table["templates"].as_array().unwrap() {
+        let got = login::render_template(
+            case["template"].as_str().unwrap(),
+            &creds(&case["credentials"]),
+        );
+        assert_eq!(
+            got.as_deref(),
+            Ok(case["rendered"].as_str().unwrap()),
+            "{}",
+            case["about"]
+        );
+    }
+    let rules: login::Inject = serde_json::from_value(table["rules"].clone()).unwrap();
+    for case in table["inject"].as_array().unwrap() {
+        let c = creds(&case["credentials"]);
+        let about = &case["about"];
+        let text = |v: &Value| v.as_str().unwrap().to_string();
+        if let Some(b) = case.get("body") {
+            let got = login::inject_body(text(&b["in"]).as_bytes(), &rules, &c).unwrap();
+            assert_eq!(String::from_utf8(got).unwrap(), text(&b["out"]), "{about}");
+        } else if let Some(q) = case.get("query") {
+            let pairs = |v: &Value| -> Vec<(String, String)> {
+                v.as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|p| (text(&p[0]), text(&p[1])))
+                    .collect()
+            };
+            let got =
+                login::inject_query(q["path"].as_str().unwrap(), &pairs(&q["in"]), &rules, &c);
+            assert_eq!(got.unwrap(), pairs(&q["out"]), "{about}");
+        } else if let Some(k) = case.get("cookie") {
+            let got = login::inject_cookie(k["in"].as_str().unwrap(), &rules, &c).unwrap();
+            assert_eq!(got, text(&k["out"]), "{about}");
+        } else if let Some(a) = case.get("answer") {
+            let got = login::inject_answer(
+                a["path"].as_str().unwrap(),
+                text(&a["in"]).as_bytes(),
+                &rules,
+                &c,
+            );
+            assert_eq!(String::from_utf8(got).unwrap(), text(&a["out"]), "{about}");
+        } else {
+            let r = &case["refused"];
+            let got = login::inject_refused(&rules, text(&r["in"]).as_bytes());
+            assert_eq!(got, r["is"].as_bool().unwrap(), "{about}");
+        }
+    }
+    for case in table["challenges"].as_array().unwrap() {
+        let c = &case["credentials"];
+        let got = login::challenge(case["challenge"].as_str().unwrap()).and_then(|ch| {
+            login::challenge_answer(
+                &ch,
+                case["method"].as_str().unwrap(),
+                case["uri"].as_str().unwrap(),
+                c["username"].as_str().unwrap(),
+                c["password"].as_str().unwrap(),
+                case["nc"].as_u64().unwrap() as u32,
+                case["cnonce"].as_str().unwrap(),
+            )
+        });
+        assert_eq!(
+            got.as_deref(),
+            case["authorization"].as_str(),
+            "{}",
+            case["about"]
+        );
+    }
+    for case in table["stale"].as_array().unwrap() {
+        let header = case["challenge"].as_str().unwrap();
+        assert_eq!(
+            login::stale(header),
+            case["stale"].as_bool().unwrap(),
+            "{header}"
+        );
+    }
+}
+
+#[test]
+fn an_http_or_inject_recipe_makes_no_session_to_run() {
+    let creds: Map<String, Value> = json!({"username": "admin", "password": "secret"})
+        .as_object()
+        .unwrap()
+        .clone();
+    for v in [
+        json!({"id": "cam", "credentials": ["username", "password"], "http": {}}),
+        json!({"id": "cam", "credentials": ["username", "password"],
+               "inject": {"cookies": [{"name": "pw", "value": "{{credential.password}}"}]}}),
+    ] {
+        let recipe = Recipe::from_value(&v).unwrap();
+        let err = block_on(login::run(
+            &recipe,
+            None,
+            &creds,
+            "http://device",
+            &Answers(|_| panic!("nothing is sent")),
+        ))
+        .unwrap_err();
+        assert!(err.0.contains("makes no session"), "{err}");
+    }
+}
+
+#[test]
+fn an_inject_marker_is_never_empty() {
+    let v = json!({"id": "cam", "credentials": ["password"],
+                   "inject": {"body": [{"between": ["", "</p>"], "value": "{{credential.password}}"}]}});
+    assert_eq!(
+        Recipe::from_value(&v).unwrap_err(),
+        "inject: body 0: between: a marker is 1 to 128 characters"
+    );
 }

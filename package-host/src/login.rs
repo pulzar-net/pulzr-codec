@@ -6,7 +6,10 @@
 //! A recipe is either declarative (`form`: steps on the device's origin,
 //! values captured from one step and used in the next, then the session to
 //! replay) or the package's own module (`wasm`: a sealed `login` event for
-//! schemes a recipe cannot say). The forwarder brings the HTTP ([`Transport`],
+//! schemes a recipe cannot say). `http` and `inject` recipes have no session
+//! to make: the forwarder answers the device's challenge on each request
+//! ([`challenge_answer`]), or puts the login into each request
+//! ([`inject_body`] and the others). The forwarder brings the HTTP ([`Transport`],
 //! bound to the device's origin) and the credentials the recipe names; it gets
 //! back a [`Session`] to keep server-side and replay, and asks [`expired`]
 //! whether a proxied answer means signing in again.
@@ -58,6 +61,12 @@ pub struct Recipe {
     pub wasm: Option<Map<String, Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub telnet: Option<Telnet>,
+    /// The device's own Basic or Digest challenge, answered: `{}` for now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http: Option<Map<String, Value>>,
+    /// The login put into each request the device's page sends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inject: Option<Inject>,
     /// The credentials it names that the manifest says are not secret
     /// (`Recipe::all` reads them); every other one is kept out of what a
     /// login hands on.
@@ -103,6 +112,73 @@ pub struct Telnet {
     pub success: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<String>,
+}
+
+/// The most rules of each kind an inject recipe has.
+pub const MAX_RULES: usize = 16;
+
+/// For a device whose page keeps no session and sends the login in every
+/// request: the page signs in with stand-ins, and the forwarder puts the
+/// login in on the way to the device.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Inject {
+    /// For the platform's page script, never a credential: what to fill in
+    /// and the button to press.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autofill: Option<Autofill>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub body: Vec<BodyRule>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub query: Vec<QueryRule>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cookies: Vec<CookieRule>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answers: Vec<AnswerRule>,
+    /// A short answer whose whole body is one of these: the login refused.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refused: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Autofill {
+    pub fields: IndexMap<String, String>,
+    pub submit: String,
+}
+
+/// What is between each pair of markers in a request body becomes `value`.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BodyRule {
+    pub between: [String; 2],
+    pub value: String,
+}
+
+/// Query parameters set on a path.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueryRule {
+    pub path: String,
+    pub params: IndexMap<String, String>,
+}
+
+/// The value of each cookie whose name matches (`*` and `?` as wildcards).
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CookieRule {
+    pub name: String,
+    pub value: String,
+}
+
+/// In the device's answers on a path, the stored username between the
+/// markers reads as the stand-in.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnswerRule {
+    pub path: String,
+    pub between: [String; 2],
+    pub username: String,
 }
 
 /// A telnet recipe made ready for the forwarder's session: what to wait for
@@ -418,6 +494,11 @@ enum Func {
     B64,
     UrlEnc,
     Json,
+    Latin1,
+    Utf8,
+    Md5,
+    Hex,
+    Alnum,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -425,6 +506,16 @@ enum Expr {
     Terms(Vec<Term>),
     Basic(String, String),
     Apply(Func, Box<Expr>),
+    /// DES-ECB with an 8-byte key.
+    Des([u8; 8], Box<Expr>),
+}
+
+/// A des-ecb key: 8 printable ASCII characters, none of them `:` `{` or `}`.
+fn des_key(k: &[u8]) -> Option<[u8; 8]> {
+    let k: [u8; 8] = k.try_into().ok()?;
+    k.iter()
+        .all(|c| (0x21..0x7f).contains(c) && !b":{}".contains(c))
+        .then_some(k)
 }
 
 fn ident(s: &str) -> bool {
@@ -445,6 +536,16 @@ fn parse_expr(s: &str) -> Result<Expr, String> {
             }
         }
     }
+    if let Some(rest) = s.strip_prefix("des-ecb:") {
+        let b = rest.as_bytes();
+        let key = b.get(..8).and_then(des_key);
+        return match key {
+            Some(key) if b.get(8) == Some(&b':') => {
+                Ok(Expr::Des(key, Box::new(parse_expr(&rest[9..])?)))
+            }
+            _ => Err("des-ecb takes an 8-character key: des-ecb:<key>:".into()),
+        };
+    }
     for (name, f) in [
         ("md5hex:", Func::Md5Hex),
         ("sha1hex:", Func::Sha1Hex),
@@ -452,6 +553,11 @@ fn parse_expr(s: &str) -> Result<Expr, String> {
         ("b64:", Func::B64),
         ("urlenc:", Func::UrlEnc),
         ("json:", Func::Json),
+        ("latin1:", Func::Latin1),
+        ("utf8:", Func::Utf8),
+        ("md5:", Func::Md5),
+        ("hex:", Func::Hex),
+        ("alnum:", Func::Alnum),
     ] {
         if let Some(rest) = s.strip_prefix(name) {
             return Ok(Expr::Apply(f, Box::new(parse_expr(rest)?)));
@@ -516,7 +622,7 @@ fn names_credential(e: &Expr, out: &mut Vec<String>) {
             _ => None,
         })),
         Expr::Basic(u, p) => out.extend([u.clone(), p.clone()]),
-        Expr::Apply(_, e) => names_credential(e, out),
+        Expr::Apply(_, e) | Expr::Des(_, e) => names_credential(e, out),
     }
 }
 
@@ -527,7 +633,7 @@ fn names_var(e: &Expr, out: &mut Vec<String>) {
             _ => None,
         })),
         Expr::Basic(..) => {}
-        Expr::Apply(_, e) => names_var(e, out),
+        Expr::Apply(_, e) | Expr::Des(_, e) => names_var(e, out),
     }
 }
 
@@ -578,9 +684,47 @@ fn credentials_in(t: &str) -> Result<Vec<String>, String> {
 
 /// `b` as the inside of a JSON string: `"`, `\\` and control characters
 /// escaped, as Python's `json.dumps(s, ensure_ascii=False)` escapes them.
-fn json_text(b: &[u8]) -> String {
-    let s = serde_json::to_string(&String::from_utf8_lossy(b)).unwrap_or_default();
+fn json_text(t: &str) -> String {
+    let s = serde_json::to_string(t).unwrap_or_default();
     s[1..s.len() - 1].to_string()
+}
+
+/// A template's value: text, or the bytes a function made.
+#[derive(Debug, Clone, PartialEq)]
+enum Val {
+    Text(String),
+    Bytes(Vec<u8>),
+}
+
+impl Val {
+    /// Text as UTF-8; bytes as they are.
+    fn bytes(&self) -> Vec<u8> {
+        match self {
+            Val::Text(t) => t.as_bytes().to_vec(),
+            Val::Bytes(b) => b.clone(),
+        }
+    }
+
+    /// Bytes read as Latin-1; text as it is.
+    fn text(&self) -> String {
+        match self {
+            Val::Text(t) => t.clone(),
+            Val::Bytes(b) => b.iter().map(|c| *c as char).collect(),
+        }
+    }
+}
+
+/// DES-ECB, zero padded to whole blocks, nothing for nothing: as some
+/// devices' pages send a password. It protects nothing.
+fn des_ecb(data: &[u8], key: &[u8; 8]) -> Vec<u8> {
+    use des::cipher::{BlockEncrypt, KeyInit, generic_array::GenericArray};
+    let cipher = des::Des::new(GenericArray::from_slice(key));
+    let mut out = data.to_vec();
+    out.resize(data.len().div_ceil(8) * 8, 0);
+    for block in out.chunks_mut(8) {
+        cipher.encrypt_block(GenericArray::from_mut_slice(block));
+    }
+    out
 }
 
 fn urlenc(b: &[u8]) -> String {
@@ -601,34 +745,32 @@ struct Values<'a> {
     secrets: &'a Secrets,
 }
 
-/// An expression's bytes, and whether they hold a secret credential. What
-/// reads a secret back (basic, `b64:`, `urlenc:`, `json:`) joins the secrets.
-fn eval(e: &Expr, v: &Values<'_>) -> Result<(Vec<u8>, bool), String> {
+/// An expression's value, and whether it holds a secret credential. What
+/// reads a secret back (all but a digest) joins the secrets.
+fn eval(e: &Expr, v: &Values<'_>) -> Result<(Val, bool), String> {
     use sha2::Digest;
     let secret = |n: &String| v.secrets.names.contains(n);
     Ok(match e {
         Expr::Terms(ts) => {
-            let mut out = Vec::new();
+            let mut out = String::new();
             let mut held = false;
             for t in ts {
                 match t {
                     Term::Credential(n) => {
                         held |= secret(n);
-                        out.extend(
-                            str_of(v.creds.get(n).ok_or_else(|| format!("no credential {n}"))?)
-                                .into_bytes(),
-                        )
+                        out.push_str(&str_of(
+                            v.creds.get(n).ok_or_else(|| format!("no credential {n}"))?,
+                        ))
                     }
-                    Term::Var(n) => out.extend(
+                    Term::Var(n) => out.push_str(
                         v.vars
                             .get(n)
-                            .ok_or_else(|| format!("nothing captured as {n}"))?
-                            .as_bytes(),
+                            .ok_or_else(|| format!("nothing captured as {n}"))?,
                     ),
-                    Term::Literal(s) => out.extend(s.as_bytes()),
+                    Term::Literal(s) => out.push_str(s),
                 }
             }
-            (out, held)
+            (Val::Text(out), held)
         }
         Expr::Basic(u, p) => {
             let get = |n: &String| {
@@ -646,38 +788,83 @@ fn eval(e: &Expr, v: &Values<'_>) -> Result<(Vec<u8>, bool), String> {
             if held {
                 v.secrets.add(out.clone());
             }
-            (out.into_bytes(), held)
+            (Val::Text(out), held)
+        }
+        Expr::Des(key, inner) => {
+            let (x, held) = eval(inner, v)?;
+            let out = Val::Bytes(des_ecb(&x.bytes(), key));
+            if held {
+                v.secrets.add(out.text());
+            }
+            (out, held)
         }
         Expr::Apply(f, inner) => {
             let (x, held) = eval(inner, v)?;
-            let readable = |out: String| {
-                if held {
-                    v.secrets.add(out.clone());
-                }
-                (out.into_bytes(), held)
-            };
-            match f {
+            let text = Val::Text;
+            let out = match f {
                 // A digest does not give the secret back.
-                Func::Md5Hex => (hex::encode(md5::Md5::digest(&x)).into_bytes(), false),
-                Func::Sha1Hex => (hex::encode(sha1::Sha1::digest(&x)).into_bytes(), false),
-                Func::Sha256Hex => (hex::encode(sha2::Sha256::digest(&x)).into_bytes(), false),
-                Func::B64 => readable(base64::engine::general_purpose::STANDARD.encode(&x)),
-                Func::UrlEnc => readable(urlenc(&x)),
-                Func::Json => readable(json_text(&x)),
+                Func::Md5Hex => return Ok((text(hex::encode(md5::Md5::digest(x.bytes()))), false)),
+                Func::Sha1Hex => {
+                    return Ok((text(hex::encode(sha1::Sha1::digest(x.bytes()))), false));
+                }
+                Func::Sha256Hex => {
+                    return Ok((text(hex::encode(sha2::Sha256::digest(x.bytes()))), false));
+                }
+                Func::Md5 => return Ok((Val::Bytes(md5::Md5::digest(x.bytes()).to_vec()), false)),
+                Func::B64 => text(base64::engine::general_purpose::STANDARD.encode(x.bytes())),
+                Func::UrlEnc => text(urlenc(&x.bytes())),
+                Func::Json => text(json_text(&x.text())),
+                Func::Latin1 => match x {
+                    Val::Text(t) => Val::Bytes(
+                        t.chars()
+                            .map(|c| u8::try_from(u32::from(c)).unwrap_or(b'?'))
+                            .collect(),
+                    ),
+                    b => b,
+                },
+                Func::Utf8 => Val::Bytes(x.bytes()),
+                Func::Hex => text(hex::encode(x.bytes())),
+                Func::Alnum => text(
+                    x.text()
+                        .chars()
+                        .filter(char::is_ascii_alphanumeric)
+                        .collect(),
+                ),
+            };
+            if held {
+                v.secrets.add(out.text());
             }
+            (out, held)
         }
     })
 }
 
 fn render(t: &str, v: &Values<'_>) -> Result<String, String> {
-    let mut out = Vec::new();
+    let mut out = String::new();
     for p in parse_template(t)? {
         match p {
-            Piece::Text(s) => out.extend(s.into_bytes()),
-            Piece::Expr(e) => out.extend(eval(&e, v)?.0),
+            Piece::Text(s) => out.push_str(&s),
+            Piece::Expr(e) => out.push_str(&eval(&e, v)?.0.text()),
         }
     }
-    Ok(String::from_utf8_lossy(&out).into_owned())
+    Ok(out)
+}
+
+/// A template with the credentials filled in, as an inject rule's value is:
+/// on the forwarder's side, where nothing it makes is handed on.
+pub fn render_template(t: &str, creds: &Credentials) -> Result<String, String> {
+    let secrets = Secrets {
+        names: BTreeSet::new(),
+        values: Mutex::new(Vec::new()),
+    };
+    render(
+        t,
+        &Values {
+            creds,
+            vars: &IndexMap::new(),
+            secrets: &secrets,
+        },
+    )
 }
 
 // -- checking a recipe -----------------------------------------------------------------
@@ -795,13 +982,18 @@ impl Recipe {
             self.form.is_some(),
             self.wasm.is_some(),
             self.telnet.is_some(),
+            self.http.is_some(),
+            self.inject.is_some(),
         ]
         .iter()
         .filter(|b| **b)
         .count()
             != 1
         {
-            return Err("a recipe is a form, a wasm or a telnet one, exactly one".into());
+            return Err(
+                "a recipe is a form, a wasm, a telnet, an http or an inject one, exactly one"
+                    .into(),
+            );
         }
         let named = |t: &str, what: &str| -> Result<(), String> {
             for c in credentials_in(t)? {
@@ -848,6 +1040,41 @@ impl Recipe {
                 no_credential(v, "a session header")?;
                 parse_template(v)?;
             }
+        }
+        if self.http.is_some() {
+            if !self.credentials.iter().any(|c| c == "password")
+                || self
+                    .credentials
+                    .iter()
+                    .any(|c| c != "username" && c != "password")
+            {
+                return Err(
+                    "an http recipe names password, and username if the device asks for one".into(),
+                );
+            }
+            if self.expired.is_some() || self.logout.is_some() || self.rotate.is_some() {
+                return Err(
+                    "an http recipe answers each challenge: it has no expired, logout or rotate"
+                        .into(),
+                );
+            }
+        }
+        if let Some(inject) = &self.inject {
+            if self.check.is_some()
+                || self.expired.is_some()
+                || self.logout.is_some()
+                || self.rotate.is_some()
+            {
+                return Err("an inject recipe carries the login in each request: \
+                            it has no check, expired, logout or rotate"
+                    .into());
+            }
+            check_inject(
+                inject,
+                &named,
+                &no_credential,
+                self.credentials.iter().any(|c| c == "username"),
+            )?;
         }
         if let Some(p) = &self.check {
             if !is_path(&p.path) {
@@ -918,6 +1145,461 @@ impl Recipe {
         }
         Ok(())
     }
+}
+
+/// An inject recipe's rules, beyond the schema.
+fn check_inject(
+    rules: &Inject,
+    named: &dyn Fn(&str, &str) -> Result<(), String>,
+    no_credential: &dyn Fn(&str, &str) -> Result<(), String>,
+    has_username: bool,
+) -> Result<(), String> {
+    if let Some(a) = &rules.autofill {
+        if a.fields
+            .values()
+            .chain([&a.submit])
+            .any(|v| v.contains("{{"))
+        {
+            return Err("inject: autofill fills in stand-ins, never a credential".into());
+        }
+    }
+    for (what, n) in [
+        ("body", rules.body.len()),
+        ("query", rules.query.len()),
+        ("cookies", rules.cookies.len()),
+        ("answers", rules.answers.len()),
+        ("refused", rules.refused.len()),
+    ] {
+        if n > MAX_RULES {
+            return Err(format!("inject: {what} is a list of at most {MAX_RULES}"));
+        }
+    }
+    let markers = rules
+        .body
+        .iter()
+        .enumerate()
+        .map(|(i, r)| (format!("inject: body {i}: between"), &r.between))
+        .chain(
+            rules
+                .answers
+                .iter()
+                .enumerate()
+                .map(|(i, r)| (format!("inject: answers {i}: between"), &r.between)),
+        );
+    for (what, between) in markers {
+        if between
+            .iter()
+            .any(|m| !(1..=128).contains(&m.chars().count()))
+        {
+            return Err(format!("{what}: a marker is 1 to 128 characters"));
+        }
+    }
+    for (i, r) in rules.body.iter().enumerate() {
+        named(&r.value, &format!("inject: body {i}: value"))?;
+    }
+    for (i, r) in rules.query.iter().enumerate() {
+        if !is_path(&r.path) {
+            return Err(format!(
+                "inject: query {i}: path is a path on the device, starting with /"
+            ));
+        }
+        no_credential(&r.path, &format!("inject: query {i}: path"))?;
+        for (name, value) in &r.params {
+            named(value, &format!("inject: query {i}: {name}"))?;
+        }
+    }
+    for (i, r) in rules.cookies.iter().enumerate() {
+        if !cookie_glob(&r.name) {
+            return Err(format!(
+                "inject: cookies {i}: name is a cookie name, with * and ? as wildcards"
+            ));
+        }
+        named(&r.value, &format!("inject: cookies {i}: value"))?;
+    }
+    for (i, r) in rules.answers.iter().enumerate() {
+        if !is_path(&r.path) {
+            return Err(format!(
+                "inject: answers {i}: path is a path on the device, starting with /"
+            ));
+        }
+        if r.username.contains("{{") {
+            return Err(format!(
+                "inject: answers {i}: username is a stand-in, never a credential"
+            ));
+        }
+    }
+    if !rules.answers.is_empty() && !has_username {
+        return Err("inject: answers need the recipe to name username".into());
+    }
+    if rules.body.is_empty() && rules.query.is_empty() && rules.cookies.is_empty() {
+        return Err(
+            "inject needs a body, query or cookies rule, or nothing carries the login".into(),
+        );
+    }
+    Ok(())
+}
+
+/// A cookie name, with `*` and `?` as wildcards: 1 to 128 of a token's
+/// characters.
+fn cookie_glob(name: &str) -> bool {
+    (1..=128).contains(&name.len())
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"!#$%&'*+.^_`|~?-".contains(&c))
+}
+
+// -- inject: the login put into each request -----------------------------------------
+
+/// `name` against a glob of `*` (anything) and `?` (one character).
+fn glob_match(glob: &str, name: &str) -> bool {
+    let (g, n): (Vec<char>, Vec<char>) = (glob.chars().collect(), name.chars().collect());
+    let (mut gi, mut ni, mut star, mut mark) = (0, 0, None, 0);
+    while ni < n.len() {
+        if gi < g.len() && (g[gi] == '?' || g[gi] == n[ni]) {
+            gi += 1;
+            ni += 1;
+        } else if gi < g.len() && g[gi] == '*' {
+            star = Some(gi);
+            mark = ni;
+            gi += 1;
+        } else if let Some(s) = star {
+            gi = s + 1;
+            mark += 1;
+            ni = mark;
+        } else {
+            return false;
+        }
+    }
+    g[gi..].iter().all(|c| *c == '*')
+}
+
+/// Whether two paths are one, slashes at either end aside.
+fn same_path(a: &str, b: &str) -> bool {
+    a.trim_matches('/') == b.trim_matches('/')
+}
+
+/// Percent-encoded as a cookie value: all but `A-Z a-z 0-9 _ . - ~ /`.
+fn cookie_value(v: &str) -> String {
+    let mut out = String::new();
+    for c in v.bytes() {
+        if c.is_ascii_alphanumeric() || b"_.-~/".contains(&c) {
+            out.push(c as char);
+        } else {
+            out.push_str(&format!("%{c:02X}"));
+        }
+    }
+    out
+}
+
+fn find(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    if from > hay.len() || needle.is_empty() {
+        return None;
+    }
+    hay[from..]
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .map(|i| i + from)
+}
+
+/// A request body with what is between each pair of markers made the rule's
+/// value, every pair, the end marker kept.
+pub fn inject_body(body: &[u8], rules: &Inject, creds: &Credentials) -> Result<Vec<u8>, String> {
+    let mut body = body.to_vec();
+    for r in &rules.body {
+        if body.is_empty() {
+            break;
+        }
+        let (s, e) = (r.between[0].as_bytes(), r.between[1].as_bytes());
+        let value = render_template(&r.value, creds)?;
+        let mut out = Vec::new();
+        let mut at = 0;
+        while let Some(i) = find(&body, s, at) {
+            let Some(j) = find(&body, e, i + s.len()) else {
+                break;
+            };
+            out.extend_from_slice(&body[at..i + s.len()]);
+            out.extend_from_slice(value.as_bytes());
+            at = j;
+        }
+        out.extend_from_slice(&body[at..]);
+        body = out;
+    }
+    Ok(body)
+}
+
+/// A request's query, as decoded pairs, with the rules for its path set:
+/// the first of a name takes the value, later ones go, a missing one is
+/// added at the end.
+pub fn inject_query(
+    path: &str,
+    pairs: &[(String, String)],
+    rules: &Inject,
+    creds: &Credentials,
+) -> Result<Vec<(String, String)>, String> {
+    let mut pairs = pairs.to_vec();
+    for r in rules.query.iter().filter(|r| same_path(&r.path, path)) {
+        for (name, t) in &r.params {
+            let value = render_template(t, creds)?;
+            match pairs.iter().position(|(n, _)| n == name) {
+                Some(first) => {
+                    pairs[first].1 = value;
+                    let mut i = 0;
+                    pairs.retain(|(n, _)| {
+                        i += 1;
+                        i - 1 == first || n != name
+                    });
+                }
+                None => pairs.push((name.clone(), value)),
+            }
+        }
+    }
+    Ok(pairs)
+}
+
+/// A request's Cookie header with each cookie a rule matches given its
+/// value. None is added.
+pub fn inject_cookie(header: &str, rules: &Inject, creds: &Credentials) -> Result<String, String> {
+    if header.is_empty() || rules.cookies.is_empty() {
+        return Ok(header.into());
+    }
+    let mut out = Vec::new();
+    for pair in header.split(';') {
+        let pair = pair.trim();
+        let rule = pair.split_once('=').and_then(|(name, _)| {
+            rules
+                .cookies
+                .iter()
+                .find(|r| glob_match(&r.name, name))
+                .map(|r| (name, r))
+        });
+        match rule {
+            Some((name, r)) => out.push(format!(
+                "{name}={}",
+                cookie_value(&render_template(&r.value, creds)?)
+            )),
+            None if !pair.is_empty() => out.push(pair.into()),
+            None => {}
+        }
+    }
+    Ok(out.join("; "))
+}
+
+/// A device's answer on `path` with the stored username between a rule's
+/// markers read as its stand-in.
+pub fn inject_answer(path: &str, body: &[u8], rules: &Inject, creds: &Credentials) -> Vec<u8> {
+    let kept = creds.get("username").map(str_of).unwrap_or_default();
+    let mut body = body.to_vec();
+    if kept.is_empty() {
+        return body;
+    }
+    for r in rules.answers.iter().filter(|r| same_path(&r.path, path)) {
+        let (s, e) = (r.between[0].as_bytes(), r.between[1].as_bytes());
+        let from = [s, kept.as_bytes(), e].concat();
+        let to = [s, r.username.as_bytes(), e].concat();
+        let mut out = Vec::new();
+        let mut at = 0;
+        while let Some(i) = find(&body, &from, at) {
+            out.extend_from_slice(&body[at..i]);
+            out.extend_from_slice(&to);
+            at = i + from.len();
+        }
+        out.extend_from_slice(&body[at..]);
+        body = out;
+    }
+    body
+}
+
+/// Whether a short answer's whole body, white space aside, is one a rule
+/// calls refused. The forwarder asks only of a 200 of at most 64 bytes.
+pub fn inject_refused(rules: &Inject, body: &[u8]) -> bool {
+    let t: String = body
+        .iter()
+        .map(|c| *c as char)
+        .collect::<String>()
+        .trim_matches([' ', '\t', '\r', '\n'])
+        .into();
+    rules.refused.iter().any(|r| *r == t)
+}
+
+// -- http: the device's challenge answered ------------------------------------------
+
+/// What a `WWW-Authenticate` asks for.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Challenge {
+    Basic,
+    /// The challenge's parameters; a name given without a value is `None`.
+    Digest(IndexMap<String, Option<String>>),
+}
+
+/// A header's comma-separated list, quoted strings kept whole (urllib's
+/// `parse_http_list`).
+fn http_list(s: &str) -> Vec<String> {
+    let (mut out, mut part, mut esc, mut quoted) = (Vec::new(), String::new(), false, false);
+    for c in s.chars() {
+        if esc {
+            part.push(c);
+            esc = false;
+        } else if quoted {
+            if c == '\\' {
+                esc = true;
+                continue;
+            }
+            if c == '"' {
+                quoted = false;
+            }
+            part.push(c);
+        } else if c == ',' {
+            out.push(std::mem::take(&mut part));
+        } else {
+            if c == '"' {
+                quoted = true;
+            }
+            part.push(c);
+        }
+    }
+    if !part.is_empty() {
+        out.push(part);
+    }
+    out.into_iter().map(|p| p.trim().to_string()).collect()
+}
+
+/// A challenge's parameters (requests' `parse_dict_header`).
+fn http_dict(s: &str) -> IndexMap<String, Option<String>> {
+    let mut out = IndexMap::new();
+    for item in http_list(s) {
+        match item.split_once('=') {
+            None => {
+                out.insert(item, None);
+            }
+            Some((n, v)) => {
+                let v = if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') {
+                    &v[1..v.len() - 1]
+                } else if v == "\"" {
+                    ""
+                } else {
+                    v
+                };
+                out.insert(n.to_string(), Some(v.to_string()));
+            }
+        }
+    }
+    out
+}
+
+fn ascii_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c')
+}
+
+/// What a challenge asks for: Digest when it is offered, else Basic, else
+/// nothing an http recipe answers.
+pub fn challenge(header: &str) -> Option<Challenge> {
+    let lower = header.to_ascii_lowercase();
+    let mut from = 0;
+    while let Some(i) = lower[from..].find("digest").map(|i| i + from) {
+        let before = lower[..i].chars().next_back();
+        let after = lower[i + 6..].chars().next();
+        if before.is_none_or(|c| ascii_space(c) || c == ',') && after.is_some_and(ascii_space) {
+            return Some(Challenge::Digest(http_dict(&header[i + 7..])));
+        }
+        from = i + 6;
+    }
+    let mut from = 0;
+    while let Some(i) = lower[from..].find("basic").map(|i| i + from) {
+        let lead = lower[..i].trim_end_matches(ascii_space);
+        let after = lower[i + 5..].chars().next();
+        if (lead.is_empty() || lead.ends_with(',')) && after.is_none_or(ascii_space) {
+            return Some(Challenge::Basic);
+        }
+        from = i + 5;
+    }
+    None
+}
+
+/// A Digest challenge that says only the nonce expired.
+pub fn stale(header: &str) -> bool {
+    let lower = header.to_ascii_lowercase();
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut from = 0;
+    while let Some(i) = lower[from..].find("stale").map(|i| i + from) {
+        from = i + 5;
+        if lower[..i].chars().next_back().is_some_and(word) {
+            continue;
+        }
+        let rest = lower[i + 5..].trim_start_matches(ascii_space);
+        let Some(rest) = rest.strip_prefix('=') else {
+            continue;
+        };
+        let rest = rest.trim_start_matches(ascii_space);
+        if rest.strip_prefix('"').unwrap_or(rest).starts_with("true") {
+            return true;
+        }
+    }
+    false
+}
+
+/// The Authorization that answers `challenge` for one request, as requests'
+/// `HTTPDigestAuth` builds it (MD5, MD5-sess, SHA, SHA-256, SHA-512; qop
+/// auth), or `None` when it cannot be answered. `nc` counts the requests
+/// on this nonce, from 1.
+pub fn challenge_answer(
+    challenge: &Challenge,
+    method: &str,
+    uri: &str,
+    username: &str,
+    password: &str,
+    nc: u32,
+    cnonce: &str,
+) -> Option<String> {
+    use sha2::Digest;
+    let chal = match challenge {
+        Challenge::Basic => {
+            return Some(format!(
+                "Basic {}",
+                base64::engine::general_purpose::STANDARD.encode(format!("{username}:{password}"))
+            ));
+        }
+        Challenge::Digest(c) => c,
+    };
+    let get = |n: &str| chal.get(n).cloned().flatten();
+    let (realm, nonce) = (get("realm")?, get("nonce")?);
+    let qop = get("qop").filter(|q| !q.is_empty());
+    let algorithm = get("algorithm").filter(|a| !a.is_empty());
+    let opaque = get("opaque").filter(|o| !o.is_empty());
+    let alg = algorithm.as_deref().unwrap_or("MD5").to_ascii_uppercase();
+    let h: fn(&[u8]) -> String = match alg.as_str() {
+        "MD5" | "MD5-SESS" => |b| hex::encode(md5::Md5::digest(b)),
+        "SHA" => |b| hex::encode(sha1::Sha1::digest(b)),
+        "SHA-256" => |b| hex::encode(sha2::Sha256::digest(b)),
+        "SHA-512" => |b| hex::encode(sha2::Sha512::digest(b)),
+        _ => return None,
+    };
+    let mut ha1 = h(format!("{username}:{realm}:{password}").as_bytes());
+    let ha2 = h(format!("{method}:{uri}").as_bytes());
+    let ncv = format!("{nc:08x}");
+    if alg == "MD5-SESS" {
+        ha1 = h(format!("{ha1}:{nonce}:{cnonce}").as_bytes());
+    }
+    let response = match &qop {
+        None => h(format!("{ha1}:{nonce}:{ha2}").as_bytes()),
+        Some(q) if q.split(',').any(|q| q == "auth") => {
+            h(format!("{ha1}:{nonce}:{ncv}:{cnonce}:auth:{ha2}").as_bytes())
+        }
+        Some(_) => return None,
+    };
+    let mut out = format!(
+        "Digest username=\"{username}\", realm=\"{realm}\", nonce=\"{nonce}\", uri=\"{uri}\", \
+         response=\"{response}\""
+    );
+    if let Some(o) = opaque {
+        out.push_str(&format!(", opaque=\"{o}\""));
+    }
+    if let Some(a) = algorithm {
+        out.push_str(&format!(", algorithm=\"{a}\""));
+    }
+    if qop.is_some() {
+        out.push_str(&format!(", qop=\"auth\", nc={ncv}, cnonce=\"{cnonce}\""));
+    }
+    Some(out)
 }
 
 // -- running one -----------------------------------------------------------------------
@@ -1152,9 +1834,16 @@ pub async fn run<T: Transport>(
                 let m = module.ok_or("a wasm recipe needs the package's module")?;
                 run_wasm(&recipe.id, m, &creds, &secrets, origin, t).await?
             }
-            _ => {
+            _ if recipe.telnet.is_some() => {
                 return Err(
                     "a telnet recipe is run on the forwarder's own session (telnet_plan)".into(),
+                );
+            }
+            _ => {
+                return Err(
+                    "an http or inject recipe makes no session: the forwarder answers \
+                            each request (challenge_answer, inject_body and the others)"
+                        .into(),
                 );
             }
         };
