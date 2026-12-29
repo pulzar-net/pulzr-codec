@@ -169,6 +169,50 @@ fn a_wrong_password_fails_without_saying_it() {
     assert_eq!(err.0, "step 1: status 200");
 }
 
+/// The made-up device, broken at `path`: a 5xx there.
+struct Broken(&'static str, u16);
+
+impl Transport for Broken {
+    async fn send(&self, r: LoginRequest) -> Result<LoginResponse, String> {
+        if r.path == self.0 && (self.0 != "/login" || r.method == "POST") {
+            return Ok(answer(self.1, &[], "Internal error"));
+        }
+        Device::default().send(r).await
+    }
+}
+
+#[test]
+fn a_device_s_5xx_is_not_a_refused_login() {
+    let run = |t: &Broken| {
+        block_on(login::run(
+            &form_recipe(),
+            None,
+            &creds("s3cret!"),
+            "https://10.0.0.5",
+            t,
+        ))
+        .unwrap_err()
+    };
+    let err = run(&Broken("/login", 503));
+    assert_eq!(err.0, "step 1: status 503: the device failed");
+    assert!(err.device_failed());
+    let err = run(&Broken("/api/status", 500));
+    assert_eq!(err.0, "check: status 500: the device failed");
+    assert!(err.device_failed());
+    let err = run(&Broken("/api/status", 404));
+    assert_eq!(err.0, "check: status 404: the session does not work");
+    assert!(!err.device_failed());
+    let err = block_on(login::run(
+        &form_recipe(),
+        None,
+        &creds("wrong-one"),
+        "https://10.0.0.5",
+        &Device::default(),
+    ))
+    .unwrap_err();
+    assert!(!err.device_failed(), "a wrong password is refused");
+}
+
 #[test]
 fn what_a_recipe_may_not_do() {
     let refused = |r: Value| Recipe::from_value(&r).unwrap_err();
@@ -725,6 +769,18 @@ fn a_rotation_runs_in_the_session_with_the_new_password() {
         err.0,
         "rotate: step 0: the device refused the password change"
     );
+    assert!(!err.device_failed());
+    let broken = Answers(|_| answer(503, &[], ""));
+    let err = block_on(login::rotate(
+        &recipe,
+        &creds("s3cret!"),
+        "Other-pass_word.2",
+        &session,
+        &broken,
+    ))
+    .unwrap_err();
+    assert_eq!(err.0, "rotate: step 0: status 503: the device failed");
+    assert!(err.device_failed());
 }
 
 #[test]
