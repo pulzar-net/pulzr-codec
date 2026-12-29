@@ -103,7 +103,7 @@ device (`login::Transport`). A `wasm` recipe's module never holds a
 credential: its requests name them as placeholders, filled in here. Read a
 manifest's recipes with `Recipe::all`, which learns from its `credentials`
 which are secret (`writeOnly`, `format: password`; every one when none is
-marked): those, and what `basic:`, `b64:`, `urlenc:` and `json:` make of them, are kept
+marked): those, and what every function but a digest makes of them, are kept
 out of a session, a module's view of the device and a rendered path. Poll
 `login::run` for a `wasm` recipe from `spawn_blocking`: the module runs on the
 polling thread. When the forwarder closes a session, `login::logout_request`
@@ -115,5 +115,16 @@ recipe's check, to prove it took. Roll back on any error from `login::rotate`, n
 only a failed check: the device may already have taken the new password. A telnet
 recipe is run on the forwarder's own session: `login::telnet_plan` gives the
 prompts to wait for and the user and password to send, and
-`login::ends_with_prompt` and `login::holds` match them as literal text. The recipe format is the SDK's
+`login::ends_with_prompt` and `login::holds` match them as literal text. An
+`http` or `inject` recipe makes no session: the forwarder keeps the login for
+the session's life and uses it on each request. For `http`,
+`login::challenge` reads the device's `WWW-Authenticate` (Digest when
+offered, else Basic), `login::challenge_answer` makes the Authorization, as
+requests' `HTTPDigestAuth` makes it, and `login::stale` says a second 401 only
+wants the new nonce. For `inject`, `login::inject_body`, `inject_query` and
+`inject_cookie` put the login into a request, `inject_answer` makes the
+device's answer show the page's stand-in username, and `inject_refused` says
+a short answer is the login refused. `login::render_template` fills a
+template in, with `latin1:`, `utf8:`, `md5:`, `hex:`, `alnum:` and
+`des-ecb:<key>:` beside the older functions. The recipe format is the SDK's
 ([integration packages](https://oss.pulzr.net/pulzr-package-sdk/integration-package.html)).

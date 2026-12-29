@@ -23,6 +23,8 @@ md-5 = "0.11"
 sha1 = "0.11"
 base64 = "0.23"
 hex = "0.4"
+# DES-ECB for login templates (des-ecb:), as some devices' pages send a password.
+des = "0.8"
 log = "0.4"
 url = "2"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "blocking"], optional = true }
