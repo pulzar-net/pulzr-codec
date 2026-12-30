@@ -18,6 +18,7 @@ codecs see them as the `pulzr` global.
 | `pulzr.base64.encode(b)`, `.decode(s)` | `base64(op, data, len)` | RFC 4648 | RFC 4648 section 10 |
 | `pulzr.crc(name, b)` | `crc(name, nl, data, len)` | The CRC catalogue's names (`'CRC-32'`, `'CRC-16/MODBUS'`, ...) | Each one's check value of `"123456789"` |
 | `pulzr.xml(text)` | `xml(data, len)` | XML to a JSON tree: entities, CDATA, namespace prefixes | An ONVIF answer |
+| `pulzr.pb.encode(schema, type, value)`, `pulzr.pb.decode(schema, type, b)` | `pb(op, schema, sl, type, tl, data, len)` | Protocol Buffers, proto2 and proto3, to and from the proto3 JSON mapping | protobuf.dev's Encoding guide |
 | `pulzr.emit(key, value)` | `emit(key, kl, json, jl)` | A reading, for a native codec | |
 | `pulzr.utf8.encode(s)`, `.decode(b)` | | The engine's own, not a host call | |
 
@@ -32,6 +33,25 @@ var gcm = { alg: 'aes', mode: 'gcm', key: keyBytes, iv: nonce12, aad: associated
 Block modes pad with PKCS#7 unless the object says `padding: false`, when the
 data must be whole blocks. A decrypt that does not open (a GCM tag that does
 not match, bad padding) throws; a codec catches it and says why.
+
+A protobuf schema is a FileDescriptorSet (`protoc --descriptor_set_out`, or
+what a device's gRPC reflection serves) as bytes, one `.proto` file's source
+as a string, or `{name: source}` for several that import each other (Google's
+well-known types resolve by themselves). The host compiles a schema once and
+keeps it, so pass the same one every call:
+
+```js
+var PROTO = { 'device.proto': '...', 'common.proto': '...' };
+var req = pulzr.pb.encode(PROTO, 'acme.Request', { getStatus: {} });   // Uint8Array
+var status = pulzr.pb.decode(PROTO, 'acme.Response', answerBytes);     // an object
+```
+
+Values follow the proto3 JSON mapping: lowerCamelCase names (field names are
+taken too), 64-bit integers as strings, bytes as base64, enums by name, and
+fields at their default value left out. An unknown JSON field, a message the
+schema lacks or bytes that do not parse throw a `TypeError` that says why;
+unknown fields on the wire are dropped. Send the bytes with `ip.grpc` (a
+gRPC device) or `ip.http`.
 
 Bytes come back as a `Uint8Array`. A variable-length answer to a native call
 is returned as its length; the module allocates that much and calls

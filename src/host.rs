@@ -32,6 +32,9 @@
 //!   base64(op, data, len) -> n | -1             0 encode, 1 decode, 2/3 the URL-safe alphabet
 //!   crc(name, name_len, data, len) -> i64       the reveng name (CRC-16/MODBUS); -1 unknown
 //!   xml(data, len) -> n                         JSON of the tree, or "!" and the error
+//!   pb(op, schema, sl, type, tl, data, len) -> n  protobuf: 0 encode (JSON in), 1 decode
+//!                                               (JSON out); a 0 byte then the answer, or "!"
+//!                                               and the error
 //!   emit(key, key_len, json, json_len) -> 0|-1  a reading (native codecs)
 //!   log(level, msg, len)                        1 a warning, 2 an error (native codecs)
 //!   take(dst)
@@ -47,7 +50,7 @@ use wasmtime::{Caller, Extern, Linker, Memory};
 pub const MODULE: &str = "pulzr:codec/v1";
 /// Every call v1 has. Adding one is a new entry; changing one is v2.
 pub const CALLS: &[&str] = &[
-    "hash", "hmac", "cipher", "aead", "base64", "crc", "xml", "emit", "log", "take",
+    "hash", "hmac", "cipher", "aead", "base64", "crc", "xml", "pb", "emit", "log", "take",
 ];
 
 /// The largest input a host call takes; past it the call answers -1. Inputs
@@ -396,6 +399,101 @@ pub fn xml(data: &[u8]) -> Vec<u8> {
     }
 }
 
+/// Protocol Buffers, for devices whose API is gRPC or protobuf over HTTP:
+/// a message to its binary wire form from the proto3 JSON mapping (op 0), or
+/// back (op 1). Every field of the schema is known to the host, so a codec
+/// carries only the `.proto` it was given, not an encoder.
+///
+/// `schema` is a FileDescriptorSet (`protoc --descriptor_set_out`, or what a
+/// device's gRPC reflection serves), or a JSON object of `.proto` sources by
+/// file name, imports among them and of Google's well-known types resolved.
+/// A schema is compiled once and kept by its hash: a codec gives the same
+/// one every call, and compiling a large one is most of the call.
+///
+/// The answer is a 0 byte and the bytes (op 0) or the JSON (op 1), or `!`
+/// and why it failed. JSON is the canonical mapping both ways: lowerCamel
+/// names (field names are taken too), 64-bit integers as strings, bytes as
+/// base64, enums by name, default values left out; unknown JSON fields are
+/// refused and unknown wire fields dropped.
+pub fn pb(op: i32, schema: &[u8], ty: &str, data: &[u8]) -> Vec<u8> {
+    use prost::Message;
+    use prost_reflect::DynamicMessage;
+    let run = || -> std::result::Result<Vec<u8>, String> {
+        let pool = pb_pool(schema)?;
+        let desc = pool
+            .get_message_by_name(ty)
+            .ok_or_else(|| format!("no message {ty} in the schema"))?;
+        match op {
+            0 => {
+                let mut de = serde_json::Deserializer::from_slice(data);
+                let msg = DynamicMessage::deserialize(desc, &mut de).map_err(|e| e.to_string())?;
+                de.end().map_err(|e| e.to_string())?;
+                Ok(msg.encode_to_vec())
+            }
+            1 => {
+                let msg = DynamicMessage::decode(desc, data).map_err(|e| e.to_string())?;
+                serde_json::to_vec(&msg).map_err(|e| e.to_string())
+            }
+            _ => Err(format!("unknown op {op}")),
+        }
+    };
+    match run() {
+        Ok(mut v) => {
+            v.insert(0, 0);
+            v
+        }
+        Err(e) => format!("!{e}").into_bytes(),
+    }
+}
+
+fn pb_pool(schema: &[u8]) -> std::result::Result<prost_reflect::DescriptorPool, String> {
+    use std::num::NonZeroUsize;
+    use std::sync::{LazyLock, Mutex};
+    // ponytail: one process-wide LRU of 32 schemas; per-tenant caps if one
+    // org's codecs ever crowd out another's.
+    static POOLS: LazyLock<Mutex<lru::LruCache<[u8; 32], prost_reflect::DescriptorPool>>> =
+        LazyLock::new(|| Mutex::new(lru::LruCache::new(NonZeroUsize::new(32).unwrap())));
+    let key = *blake3::hash(schema).as_bytes();
+    if let Some(p) = POOLS.lock().unwrap().get(&key) {
+        return Ok(p.clone());
+    }
+    let pool = if schema.first() == Some(&b'{') {
+        let files: indexmap::IndexMap<String, String> =
+            serde_json::from_slice(schema).map_err(|e| format!("schema: {e}"))?;
+        compile_protos(&files)?
+    } else {
+        prost_reflect::DescriptorPool::decode(schema).map_err(|e| format!("schema: {e}"))?
+    };
+    POOLS.lock().unwrap().put(key, pool.clone());
+    Ok(pool)
+}
+
+fn compile_protos(
+    files: &indexmap::IndexMap<String, String>,
+) -> std::result::Result<prost_reflect::DescriptorPool, String> {
+    use protox::file::{ChainFileResolver, File, FileResolver, GoogleFileResolver};
+    struct Sources(indexmap::IndexMap<String, String>);
+    impl FileResolver for Sources {
+        fn open_file(&self, name: &str) -> std::result::Result<File, protox::Error> {
+            match self.0.get(name) {
+                Some(src) => File::from_source(name, src),
+                None => Err(protox::Error::file_not_found(name)),
+            }
+        }
+    }
+    if files.is_empty() {
+        return Err("schema: no .proto files".into());
+    }
+    let mut chain = ChainFileResolver::new();
+    chain.add(Sources(files.clone()));
+    chain.add(GoogleFileResolver::new());
+    let mut c = protox::Compiler::with_file_resolver(chain);
+    c.include_imports(true);
+    c.open_files(files.keys())
+        .map_err(|e| format!("schema: {e}"))?;
+    Ok(c.descriptor_pool())
+}
+
 pub fn add_to_linker(linker: &mut Linker<State>) -> Result<()> {
     linker.func_wrap(
         MODULE,
@@ -488,6 +586,21 @@ pub fn add_to_linker(linker: &mut Linker<State>) -> Result<()> {
         let out = read(&mut c, p, l).map(|d| xml(&d));
         answer(&mut c, out)
     })?;
+    linker.func_wrap(
+        MODULE,
+        "pb",
+        |mut c: Caller<'_, State>, op: i32, sp: u32, sl: u32, tp: u32, tl: u32, p: u32, l: u32| {
+            let out = match (
+                read(&mut c, sp, sl),
+                read(&mut c, tp, tl.min(512)),
+                read(&mut c, p, l),
+            ) {
+                (Some(s), Some(t), Some(d)) => Some(pb(op, &s, &String::from_utf8_lossy(&t), &d)),
+                _ => None,
+            };
+            answer(&mut c, out)
+        },
+    )?;
     linker.func_wrap(
         MODULE,
         "emit",

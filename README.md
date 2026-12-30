@@ -173,6 +173,7 @@ global.
 | `base64(op, data, len)` | `pulzr.base64.encode`, `.decode` | RFC 4648 §10 |
 | `crc(name, nl, data, len)` | `pulzr.crc(name, b)` | Catalogue check values of `"123456789"` |
 | `xml(data, len)` | `pulzr.xml(text)` | An ONVIF answer: entities, CDATA, prefixes |
+| `pb(op, schema, sl, type, tl, data, len)` | `pulzr.pb.encode(schema, type, value)`, `pulzr.pb.decode(schema, type, b)` | protobuf.dev's Encoding guide; the proto3 JSON mapping |
 | `emit(key, kl, json, jl)` | `pulzr.emit(key, value)` | |
 | `log(level, msg, len)` | | |
 | `take(dst)` | | |

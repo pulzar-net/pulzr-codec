@@ -1,6 +1,6 @@
 [package]
 name = "pulzr-codec"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 license = "Apache-2.0"
 description = "Pulzr's codec runtime: JS (QuickJS) and native codecs as WASM on wasmtime"
@@ -43,6 +43,9 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync",
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json"] }
 jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+prost-reflect = { version = "0.16.5", features = ["serde"] }
+protox = "0.10.0"
+prost = "0.14"
 
 [dev-dependencies]
 wat = "1"

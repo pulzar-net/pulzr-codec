@@ -200,6 +200,9 @@ fn the_codec_api_from_js() {
           pulzr.encrypt({alg: "aes", mode: "gcm", key: new Uint8Array(16), iv: new Uint8Array(12), aad: "x"}, "hi"))),
         text: pulzr.utf8.decode(pulzr.utf8.encode("é€😀")), bad8: pulzr.utf8.decode([0xff, 0x41]),
         version: pulzr.version,
+        pb: hex(pulzr.pb.encode("syntax = 'proto3'; message T { int32 a = 1; string b = 2; }", "T", {a: 150, b: "hi"})),
+        unpb: pulzr.pb.decode({"t.proto": "syntax = 'proto3'; package p; message T { int32 a = 1; }"}, "p.T", [0x08, 0x96, 0x01]).a,
+        badpb: (function () { try { pulzr.pb.decode("syntax = 'proto3'; message T {}", "Nope", []); } catch (e) { return e.message; } })(),
       } };
     }"#;
     let v = js("api", src);
@@ -213,6 +216,9 @@ fn the_codec_api_from_js() {
     assert_eq!(d["unb64"], "666f6f");
     assert_eq!(d["crc"], 0x4b37);
     assert_eq!(d["xml"], "hi");
+    assert_eq!(d["pb"], "08960112026869");
+    assert_eq!(d["unpb"], 150);
+    assert_eq!(d["badpb"], "protobuf: no message Nope in the schema");
     assert_eq!(
         d["sha256"],
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"

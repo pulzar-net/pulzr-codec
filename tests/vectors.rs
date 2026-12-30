@@ -1,7 +1,7 @@
 //! Every host call against its standard's own test vectors (rule 4 of the
 //! codec API, src/host.rs).
 
-use pulzr_codec::host::{aead, base64, cipher, crc, hash, hmac, xml};
+use pulzr_codec::host::{aead, base64, cipher, crc, hash, hmac, pb, xml};
 
 fn h(s: &str) -> Vec<u8> {
     hex::decode(s.replace(' ', "")).unwrap()
@@ -407,4 +407,94 @@ fn xml_tree() {
             String::from_utf8_lossy(bad)
         );
     }
+}
+
+/// protobuf.dev, "Encoding": the guide's own examples (a varint, a string, a
+/// submessage, a packed repeated field), with the schema as `.proto` sources.
+fn encoding_guide() -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({
+        "t.proto": r#"syntax = "proto3"; package t;
+            import "google/protobuf/timestamp.proto";
+            message Test1 { int32 a = 1; }
+            message Test2 { string b = 2; }
+            message Test3 { Test1 c = 3; }
+            message Test4 { string d = 4; repeated int32 e = 6; }
+            message Big { int64 n = 1; bytes raw = 2; google.protobuf.Timestamp at = 3; }"#,
+        "u.proto": r#"syntax = "proto3"; import "t.proto"; package u; message Wrap { t.Test2 two = 1; }"#,
+    }))
+    .unwrap()
+}
+
+#[test]
+fn protobuf_encoding_guide() {
+    let schema = &encoding_guide()[..];
+    let run = |op, ty: &str, d: &[u8]| {
+        let out = pb(op, schema, ty, d);
+        assert_eq!(out.first(), Some(&0), "{}", String::from_utf8_lossy(&out));
+        out[1..].to_vec()
+    };
+    for (ty, json, wire) in [
+        ("t.Test1", r#"{"a":150}"#, "089601"),
+        ("t.Test2", r#"{"b":"testing"}"#, "120774657374696e67"),
+        ("t.Test3", r#"{"c":{"a":150}}"#, "1a03089601"),
+        (
+            "t.Test4",
+            r#"{"d":"hello","e":[1,2,3]}"#,
+            "220568656c6c6f3203010203",
+        ),
+        (
+            "u.Wrap",
+            r#"{"two":{"b":"testing"}}"#,
+            "0a09120774657374696e67",
+        ),
+    ] {
+        assert_eq!(hex::encode(run(0, ty, json.as_bytes())), wire, "{ty}");
+        let back: serde_json::Value =
+            serde_json::from_slice(&run(1, ty, &hex::decode(wire).unwrap())).unwrap();
+        assert_eq!(
+            back,
+            serde_json::from_str::<serde_json::Value>(json).unwrap(),
+            "{ty}"
+        );
+    }
+    // The JSON mapping: 64-bit integers as strings, bytes as base64, a
+    // well-known type in its own form, defaults left out.
+    let big = run(
+        0,
+        "t.Big",
+        br#"{"n":"9007199254740993","raw":"AQI=","at":"1970-01-01T00:00:01Z"}"#,
+    );
+    let v: serde_json::Value = serde_json::from_slice(&run(1, "t.Big", &big)).unwrap();
+    assert_eq!(
+        v,
+        serde_json::json!({"n": "9007199254740993", "raw": "AQI=", "at": "1970-01-01T00:00:01Z"})
+    );
+    assert_eq!(run(1, "t.Test1", b""), b"{}");
+    // Unknown wire fields are dropped; unknown JSON fields refused.
+    assert_eq!(
+        run(1, "t.Test1", &hex::decode("0896011001").unwrap()),
+        br#"{"a":150}"#
+    );
+    for (op, ty, d) in [
+        (0, "t.Test1", &br#"{"zz":1}"#[..]),
+        (0, "t.Test1", b"{"),
+        (1, "t.Test1", b"\x08"),
+        (0, "t.Nope", b"{}"),
+        (2, "t.Test1", b""),
+    ] {
+        assert!(pb(op, schema, ty, d).starts_with(b"!"), "{op} {ty}");
+    }
+    assert!(pb(0, br#"{"x.proto": "message {"}"#, "x", b"{}").starts_with(b"!"));
+    assert!(pb(0, b"\xff\xff", "x", b"{}").starts_with(b"!"));
+}
+
+#[test]
+fn protobuf_descriptor_set() {
+    // The same schema as a FileDescriptorSet, as gRPC reflection serves it.
+    let mut c = protox::Compiler::with_file_resolver(protox::file::GoogleFileResolver::new());
+    c.include_imports(true);
+    c.open_file("google/protobuf/duration.proto").unwrap();
+    let set = c.encode_file_descriptor_set();
+    let out = pb(0, &set, "google.protobuf.Duration", br#""1.5s""#);
+    assert_eq!(hex::encode(&out[1..]), "08011080cab5ee01");
 }

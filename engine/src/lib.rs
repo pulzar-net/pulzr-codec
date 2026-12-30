@@ -42,6 +42,8 @@ unsafe extern "C" {
     fn base64(op: i32, data: *const u8, len: usize) -> i32;
     fn crc(name: *const u8, name_len: usize, data: *const u8, len: usize) -> i64;
     fn xml(data: *const u8, len: usize) -> i32;
+    fn pb(op: i32, schema: *const u8, schema_len: usize, ty: *const u8, ty_len: usize,
+          data: *const u8, len: usize) -> i32;
     fn take(dst: *mut u8);
 }
 
@@ -155,6 +157,12 @@ fn host<'js>(ctx: &Ctx<'js>) -> q::Result<Object<'js>> {
         let d = bytes(&ctx, &d)?;
         let out = taken(unsafe { xml(d.as_ptr(), d.len()) }).unwrap_or_else(|| b"!XML too large".to_vec());
         q::String::from_str(ctx.clone(), &String::from_utf8_lossy(&out))
+    })?)?;
+    h.set("pb", Function::new(ctx.clone(), |ctx: Ctx<'js>, op: i32, s: Value<'js>, ty: String, d: Value<'js>| {
+        let (s, d) = (bytes(&ctx, &s)?, bytes(&ctx, &d)?);
+        let out = taken(unsafe { pb(op, s.as_ptr(), s.len(), ty.as_ptr(), ty.len(), d.as_ptr(), d.len()) })
+            .unwrap_or_else(|| b"!protobuf input too large".to_vec());
+        u8array(&ctx, Some(out))
     })?)?;
     Ok(h)
 }

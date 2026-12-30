@@ -9,6 +9,7 @@
 (function (host, Buffer) {
   var parse = JSON.parse, stringify = JSON.stringify, DateCtor = Date, PromiseCtor = Promise;
   var isFin = isFinite, freeze = Object.freeze;
+  var isView = ArrayBuffer.isView, AB = ArrayBuffer, isArray = Array.isArray;
   var clean = function (k, v) { return typeof v === 'number' && !isFin(v) ? undefined : v; };
 
   // quickjs-emscripten's dump, then the earlier runtime's describe().
@@ -47,6 +48,16 @@
   function waiting() {
     var p = globalThis.__codec_pending;
     return typeof p === 'function' ? stringify(p()) : '{"__stuck":true}';
+  }
+
+  function pbCall(op, schema, type, data) {
+    if (typeof schema === 'string') schema = { 'schema.proto': schema };
+    if (schema && typeof schema === 'object' && !isView(schema) && !(schema instanceof AB) && !isArray(schema)) {
+      schema = stringify(schema);
+    }
+    var out = host.pb(op, schema, String(type), data);
+    if (out[0] !== 0) throw new TypeError('protobuf: ' + host.utf8dec(out.subarray(1)));
+    return out.subarray(1);
   }
 
   // pulzr.emit(): readings beside the returned `data`; the codec's own keys win.
@@ -116,6 +127,12 @@
       if (t.charAt(0) === '!') throw new SyntaxError('XML: ' + t.slice(1));
       return parse(t);
     },
+    // A schema is a FileDescriptorSet (Uint8Array), one .proto's source, or
+    // {name: source} for several; the host compiles it once per distinct one.
+    pb: freeze({
+      encode: function (schema, type, value) { return pbCall(0, schema, type, stringify(value)); },
+      decode: function (schema, type, b) { return parse(host.utf8dec(pbCall(1, schema, type, b))); },
+    }),
     emit: function (key, value) {
       if (!emitted) emitted = {};
       emitted[String(key)] = value;
