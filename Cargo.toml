@@ -15,9 +15,9 @@ exclude = ["engine", "examples/native-sample"]
 
 [dependencies]
 anyhow = "1"
-wasmtime = { version = "51.0.0", default-features = false, features = ["cranelift", "pooling-allocator", "runtime", "std", "parallel-compilation", "cache", "async", "anyhow"] }
+wasmtime = { version = "52.0.1", default-features = false, features = ["cranelift", "pooling-allocator", "runtime", "std", "parallel-compilation", "cache", "async", "anyhow"] }
 wasmtime-wasi = { version = "52.0.1", default-features = false, features = ["p1"] }
-wasmtime-wizer = { version = "51.0.0", default-features = false, features = ["wasmtime"] }
+wasmtime-wizer = { version = "52.0.1", default-features = false, features = ["wasmtime"] }
 wasm-encoder = "0.264"
 wasmparser = "0.264"
 serde = { version = "1", features = ["derive"] }
