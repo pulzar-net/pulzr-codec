@@ -236,8 +236,13 @@ impl Runtime {
         let mut c = Config::new();
         c.epoch_interruption(true);
         // QuickJS-ng has no stack limit on WASI, so recursion ends here, as a
-        // trap; the host threads that run codecs have 32 MB stacks for it.
-        c.max_wasm_stack(env("PULZR_WASM_STACK", 2 << 20));
+        // trap; the host threads that run codecs have 16 MB stacks for it.
+        // 3 MB: wasmtime 52's x86-64 frames fit 2,460 of a JS recursion in
+        // 2 MB where 51's fit 2,722, and codecs were promised 2,500.
+        let stack = env("PULZR_WASM_STACK", 3 << 20);
+        c.max_wasm_stack(stack);
+        // The Wizer snapshot runs async, on a fiber this big.
+        c.async_stack_size(stack + (1 << 20));
         let mut p = PoolingAllocationConfig::default();
         p.total_core_instances(cfg.instances * 2)
             .total_memories(cfg.instances)

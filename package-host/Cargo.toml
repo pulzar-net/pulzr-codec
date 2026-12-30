@@ -14,7 +14,7 @@ default = ["reqwest"]
 reqwest = ["dep:reqwest"]
 
 [dependencies]
-wasmtime = { version = "51.0.0", default-features = false, features = ["cranelift", "runtime", "std", "parallel-compilation", "anyhow"] }
+wasmtime = { version = "52.0.1", default-features = false, features = ["cranelift", "runtime", "std", "parallel-compilation", "anyhow"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 indexmap = { version = "2", features = ["serde"] }
